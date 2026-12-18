@@ -1,141 +1,48 @@
-"""tests for exercise detection rules and the llm fallback."""
+"""tests for llm exercise detection from pose landmarks."""
 
 import json
+import logging
+import math
 
 import httpx2
 import numpy as np
 import pytest
-from numpy.typing import NDArray
 
 from pipeline.detect import (
+    LANDMARK_NAMES,
     Detection,
     DetectionError,
     detect_exercise,
-    detect_with_llm_fallback,
 )
 from pipeline.grading import USER_AGENT
-from pipeline.pose import PoseTrack
+from pipeline.pose import LANDMARK_COUNT, PoseTrack
 
-FRAME_COUNT = 32
-WIDTH_PX = 1000
-HEIGHT_PX = 1000
-FPS = 15.0
-
-LEFT_SHOULDER = 11
-RIGHT_SHOULDER = 12
-LEFT_ELBOW = 13
-RIGHT_ELBOW = 14
-LEFT_WRIST = 15
-RIGHT_WRIST = 16
-LEFT_HIP = 23
-RIGHT_HIP = 24
-LEFT_KNEE = 25
-RIGHT_KNEE = 26
-LEFT_ANKLE = 27
-RIGHT_ANKLE = 28
+VALID_ANSWER = {
+    "exercise": "squat",
+    "confidence": 0.87,
+    "reason": "hips drop and knees bend through every rep",
+}
 
 
-def _make_track(points: NDArray[np.float64]) -> PoseTrack:
-    """build a pose track with every landmark visible."""
-    frame_count = points.shape[0]
+def _make_track(frame_count: int = 150, fps: float = 15.0) -> PoseTrack:
+    """build a synthetic pose track with varied coordinates and one missing x."""
+    points = np.full((frame_count, LANDMARK_COUNT, 2), 0.5, dtype=np.float64)
+    visibility = np.ones((frame_count, LANDMARK_COUNT), dtype=np.float64)
+    points[:, :, 0] = np.linspace(0.1, 0.9, frame_count, dtype=np.float64)[:, None]
+    points[0, 0, 0] = math.nan
+    points[0, 1, 0] = 0.123456
+    points[0, 1, 1] = 0.987654
+    visibility[0, 0] = 0.44
+    visibility[0, 1] = 0.96
+    timestamps_s = np.arange(frame_count, dtype=np.float64) / fps
     return PoseTrack(
-        fps=FPS,
-        width_px=WIDTH_PX,
-        height_px=HEIGHT_PX,
-        timestamps_s=np.arange(frame_count, dtype=np.float64) / FPS,
+        fps=fps,
+        width_px=1280,
+        height_px=720,
+        timestamps_s=timestamps_s,
         points=points,
-        visibility=np.ones((frame_count, 33), dtype=np.float64),
+        visibility=visibility,
     )
-
-
-def _set_pair(
-    points: NDArray[np.float64],
-    frame: int,
-    left_index: int,
-    right_index: int,
-    x: float,
-    y: float,
-) -> None:
-    """place both left and right landmarks of a pair at the same point."""
-    for index in (left_index, right_index):
-        points[frame, index, 0] = x
-        points[frame, index, 1] = y
-
-
-def _squat_track() -> PoseTrack:
-    """upright torso with cycling knees and arms hanging below the shoulders."""
-    points = np.full((FRAME_COUNT, 33, 2), 0.5, dtype=np.float64)
-    phases = np.linspace(0.0, 2.0 * np.pi, FRAME_COUNT, endpoint=False)
-    for frame, phase in enumerate(phases):
-        _set_pair(points, frame, LEFT_SHOULDER, RIGHT_SHOULDER, 0.5, 0.3)
-        _set_pair(points, frame, LEFT_HIP, RIGHT_HIP, 0.5, 0.55)
-        _set_pair(points, frame, LEFT_KNEE, RIGHT_KNEE, 0.5, 0.72)
-        ankle_x = 0.5 + 0.28 * float(np.sin(phase))
-        _set_pair(points, frame, LEFT_ANKLE, RIGHT_ANKLE, ankle_x, 0.9)
-        _set_pair(points, frame, LEFT_ELBOW, RIGHT_ELBOW, 0.5, 0.45)
-        _set_pair(points, frame, LEFT_WRIST, RIGHT_WRIST, 0.5, 0.6)
-    return _make_track(points)
-
-
-def _pushup_track() -> PoseTrack:
-    """horizontal torso with cycling elbows and hands below the shoulders."""
-    points = np.full((FRAME_COUNT, 33, 2), 0.5, dtype=np.float64)
-    phases = np.linspace(0.0, 2.0 * np.pi, FRAME_COUNT, endpoint=False)
-    for frame, phase in enumerate(phases):
-        _set_pair(points, frame, LEFT_SHOULDER, RIGHT_SHOULDER, 0.3, 0.5)
-        _set_pair(points, frame, LEFT_HIP, RIGHT_HIP, 0.6, 0.5)
-        elbow_x = 0.3 + 0.15 * float(np.sin(phase))
-        _set_pair(points, frame, LEFT_ELBOW, RIGHT_ELBOW, elbow_x, 0.625)
-        _set_pair(points, frame, LEFT_WRIST, RIGHT_WRIST, 0.3, 0.75)
-        _set_pair(points, frame, LEFT_KNEE, RIGHT_KNEE, 0.75, 0.55)
-        _set_pair(points, frame, LEFT_ANKLE, RIGHT_ANKLE, 0.9, 0.6)
-    return _make_track(points)
-
-
-def _pullup_track() -> PoseTrack:
-    """upright torso with wrists above the shoulders and cycling elbows."""
-    points = np.full((FRAME_COUNT, 33, 2), 0.5, dtype=np.float64)
-    phases = np.linspace(0.0, 2.0 * np.pi, FRAME_COUNT, endpoint=False)
-    for frame, phase in enumerate(phases):
-        _set_pair(points, frame, LEFT_SHOULDER, RIGHT_SHOULDER, 0.5, 0.35)
-        _set_pair(points, frame, LEFT_HIP, RIGHT_HIP, 0.5, 0.65)
-        elbow_x = 0.5 + 0.18 * float(np.sin(phase))
-        _set_pair(points, frame, LEFT_ELBOW, RIGHT_ELBOW, elbow_x, 0.235)
-        _set_pair(points, frame, LEFT_WRIST, RIGHT_WRIST, 0.5, 0.12)
-        _set_pair(points, frame, LEFT_KNEE, RIGHT_KNEE, 0.5, 0.82)
-        _set_pair(points, frame, LEFT_ANKLE, RIGHT_ANKLE, 0.5, 0.95)
-    return _make_track(points)
-
-
-def _ambiguous_track() -> PoseTrack:
-    """upright torso with knees cycling and wrists above the shoulders in 3/8 frames."""
-    points = np.full((FRAME_COUNT, 33, 2), 0.5, dtype=np.float64)
-    phases = np.linspace(0.0, 2.0 * np.pi, FRAME_COUNT, endpoint=False)
-    for frame, phase in enumerate(phases):
-        _set_pair(points, frame, LEFT_SHOULDER, RIGHT_SHOULDER, 0.5, 0.3)
-        _set_pair(points, frame, LEFT_HIP, RIGHT_HIP, 0.5, 0.55)
-        _set_pair(points, frame, LEFT_KNEE, RIGHT_KNEE, 0.5, 0.72)
-        ankle_x = 0.5 + 0.28 * float(np.sin(phase))
-        _set_pair(points, frame, LEFT_ANKLE, RIGHT_ANKLE, ankle_x, 0.9)
-        wrist_y = 0.15 if frame < 12 else 0.45
-        elbow_x = 0.5 + 0.12 * float(np.sin(phase))
-        elbow_y = (0.3 + wrist_y) / 2.0
-        _set_pair(points, frame, LEFT_ELBOW, RIGHT_ELBOW, elbow_x, elbow_y)
-        _set_pair(points, frame, LEFT_WRIST, RIGHT_WRIST, 0.5, wrist_y)
-    return _make_track(points)
-
-
-def _standing_still_track() -> PoseTrack:
-    """standing pose whose joints never move."""
-    points = np.full((FRAME_COUNT, 33, 2), 0.5, dtype=np.float64)
-    for frame in range(FRAME_COUNT):
-        _set_pair(points, frame, LEFT_SHOULDER, RIGHT_SHOULDER, 0.5, 0.3)
-        _set_pair(points, frame, LEFT_HIP, RIGHT_HIP, 0.5, 0.55)
-        _set_pair(points, frame, LEFT_KNEE, RIGHT_KNEE, 0.5, 0.72)
-        _set_pair(points, frame, LEFT_ANKLE, RIGHT_ANKLE, 0.5, 0.9)
-        _set_pair(points, frame, LEFT_ELBOW, RIGHT_ELBOW, 0.5, 0.45)
-        _set_pair(points, frame, LEFT_WRIST, RIGHT_WRIST, 0.5, 0.6)
-    return _make_track(points)
 
 
 def _chat_response(content: str) -> httpx2.Response:
@@ -143,66 +50,26 @@ def _chat_response(content: str) -> httpx2.Response:
     return httpx2.Response(200, json={"choices": [{"message": {"content": content}}]})
 
 
-def test_detects_synthetic_squat() -> None:
-    detection = detect_exercise(_squat_track())
-
-    assert detection.name == "squat"
-    assert detection.confidence >= 0.6
-    assert detection.features["torso_angle_deg"] >= 70.0
-    assert detection.features["wrists_above_shoulders_fraction"] == 0.0
-    assert detection.features["knee_angle_range_deg"] >= 45.0
-
-
-def test_detects_synthetic_pushup() -> None:
-    detection = detect_exercise(_pushup_track())
-
-    assert detection.name == "pushup"
-    assert detection.confidence >= 0.6
-    assert detection.features["torso_angle_deg"] <= 35.0
-    assert detection.features["elbow_angle_range_deg"] >= 80.0
+def _user_payload(request: httpx2.Request) -> dict[str, object]:
+    """extract the decoded user message payload from a chat completions request."""
+    body: dict[str, object] = json.loads(request.content)
+    messages = body["messages"]
+    assert isinstance(messages, list)
+    assert messages[1]["role"] == "user"
+    payload: dict[str, object] = json.loads(messages[1]["content"])
+    return payload
 
 
-def test_detects_synthetic_pullup() -> None:
-    detection = detect_exercise(_pullup_track())
-
-    assert detection.name == "pullup"
-    assert detection.confidence >= 0.6
-    assert detection.features["wrists_above_shoulders_fraction"] >= 0.5
-    assert detection.features["elbow_angle_range_deg"] >= 80.0
-
-
-def test_rejects_standing_still_track_as_no_motion() -> None:
-    with pytest.raises(DetectionError, match="could not tell which exercise this is"):
-        detect_exercise(_standing_still_track())
-
-
-def test_rejects_track_with_too_many_missing_landmarks() -> None:
-    points = np.full((20, 33, 2), np.nan, dtype=np.float64)
-    points[0] = 0.5
-    track = _make_track(points)
-
-    with pytest.raises(DetectionError, match="could not tell which exercise this is"):
-        detect_exercise(track)
-
-
-def test_ambiguous_track_has_low_rules_confidence() -> None:
-    detection = detect_exercise(_ambiguous_track())
-
-    assert detection.confidence < 0.6
-
-
-def test_llm_fallback_sends_only_feature_numbers_and_returns_choice() -> None:
-    track = _ambiguous_track()
-    rules = detect_exercise(track)
+def test_detect_exercise_parses_answer_and_sends_expected_request() -> None:
     captured: list[httpx2.Request] = []
 
     def handler(request: httpx2.Request) -> httpx2.Response:
         captured.append(request)
-        return _chat_response(json.dumps({"exercise": "squat"}))
+        return _chat_response(json.dumps(VALID_ANSWER))
 
     with httpx2.Client(transport=httpx2.MockTransport(handler)) as client:
-        detection = detect_with_llm_fallback(
-            track,
+        detection = detect_exercise(
+            _make_track(),
             api_key="secret-key",
             base_url="https://llm.example.test/v1/",
             model="test-model",
@@ -211,8 +78,8 @@ def test_llm_fallback_sends_only_feature_numbers_and_returns_choice() -> None:
 
     assert detection == Detection(
         name="squat",
-        confidence=1.0,
-        features=rules.features,
+        confidence=0.87,
+        reason="hips drop and knees bend through every rep",
     )
     assert len(captured) == 1
     request = captured[0]
@@ -220,128 +87,283 @@ def test_llm_fallback_sends_only_feature_numbers_and_returns_choice() -> None:
     assert str(request.url) == "https://llm.example.test/v1/chat/completions"
     assert request.headers["authorization"] == "Bearer secret-key"
     assert request.headers["user-agent"] == USER_AGENT
-    assert request.headers["x-opencode-session"]
     body: dict[str, object] = json.loads(request.content)
     assert body["model"] == "test-model"
     assert body["response_format"] == {"type": "json_object"}
+    assert body["temperature"] == 0
     messages = body["messages"]
     assert isinstance(messages, list)
     assert messages[0]["role"] == "system"
-    assert "json" in messages[0]["content"]
-    assert messages[1]["role"] == "user"
-    sent = json.loads(messages[1]["content"])
-    assert sent == rules.features
-    assert set(sent) == {
-        "torso_angle_deg",
-        "wrists_above_shoulders_fraction",
-        "knee_angle_range_deg",
-        "elbow_angle_range_deg",
-        "hip_vertical_range_rel",
-    }
+    system_prompt = messages[0]["content"]
+    assert isinstance(system_prompt, str)
+    assert "mediapipe pose landmarks" in system_prompt
+    assert "y" in system_prompt and "downward" in system_prompt
+    assert "squat" in system_prompt
+    assert "pushup" in system_prompt
+    assert "pullup" in system_prompt
+    assert "none" in system_prompt
+    assert "json only" in system_prompt
+    assert "reason" in system_prompt
 
 
-def test_llm_fallback_skips_request_when_rules_confident() -> None:
+def test_detect_exercise_sets_session_header() -> None:
+    captured: list[httpx2.Request] = []
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        captured.append(request)
+        return _chat_response(json.dumps(VALID_ANSWER))
+
+    with httpx2.Client(transport=httpx2.MockTransport(handler)) as client:
+        detect_exercise(
+            _make_track(),
+            api_key="secret-key",
+            base_url="https://llm.example.test/v1",
+            model="test-model",
+            client=client,
+        )
+
+    session_id = captured[0].headers["x-opencode-session"]
+    assert len(session_id) == 32
+    assert all(character in "0123456789abcdef" for character in session_id)
+
+
+def test_payload_contains_sampled_landmarks_and_is_bounded() -> None:
+    captured: list[httpx2.Request] = []
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        captured.append(request)
+        return _chat_response(json.dumps(VALID_ANSWER))
+
+    with httpx2.Client(transport=httpx2.MockTransport(handler)) as client:
+        detect_exercise(
+            _make_track(frame_count=150, fps=15.0),
+            api_key="secret-key",
+            base_url="https://llm.example.test/v1",
+            model="test-model",
+            client=client,
+        )
+
+    payload = _user_payload(captured[0])
+    assert payload["width_px"] == 1280
+    assert payload["height_px"] == 720
+    assert payload["fps"] == 15.0
+    assert payload["duration_s"] == 10.0
+    assert payload["landmark_names"] == list(LANDMARK_NAMES)
+    assert len(LANDMARK_NAMES) == LANDMARK_COUNT
+    assert LANDMARK_NAMES[0] == "nose"
+    assert LANDMARK_NAMES[11] == "left_shoulder"
+    assert LANDMARK_NAMES[23] == "left_hip"
+    assert LANDMARK_NAMES[32] == "right_foot_index"
+
+    frames = payload["frames"]
+    assert isinstance(frames, list)
+    # 10 s at about 3 fps samples 30 frames
+    assert len(frames) == 30
+    first_frame = frames[0]
+    assert isinstance(first_frame, dict)
+    assert first_frame["time_s"] == 0.0
+    landmarks = first_frame["landmarks"]
+    assert isinstance(landmarks, list)
+    assert len(landmarks) == LANDMARK_COUNT
+    assert landmarks[0] == [None, 0.5, 0.4]
+    assert landmarks[1] == [0.12, 0.99, 1.0]
+    assert len(landmarks[0]) == 3
+    for frame in frames:
+        assert isinstance(frame, dict)
+        frame_landmarks = frame["landmarks"]
+        assert isinstance(frame_landmarks, list)
+        assert len(frame_landmarks) == LANDMARK_COUNT
+        for landmark in frame_landmarks:
+            assert isinstance(landmark, list)
+            assert len(landmark) == 3
+
+    user_content = json.loads(captured[0].content)["messages"][1]["content"]
+    assert isinstance(user_content, str)
+    assert "NaN" not in user_content
+    assert len(user_content) < 30_000
+
+
+def test_payload_caps_sampled_frames_for_long_tracks() -> None:
+    captured: list[httpx2.Request] = []
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        captured.append(request)
+        return _chat_response(json.dumps(VALID_ANSWER))
+
+    with httpx2.Client(transport=httpx2.MockTransport(handler)) as client:
+        detect_exercise(
+            _make_track(frame_count=300, fps=15.0),
+            api_key="secret-key",
+            base_url="https://llm.example.test/v1",
+            model="test-model",
+            client=client,
+        )
+
+    payload = _user_payload(captured[0])
+    frames = payload["frames"]
+    assert isinstance(frames, list)
+    assert len(frames) == 40
+    user_content = json.loads(captured[0].content)["messages"][1]["content"]
+    assert isinstance(user_content, str)
+    assert len(user_content) < 30_000
+
+
+def test_detect_exercise_raises_on_none_choice() -> None:
     calls = 0
 
     def handler(request: httpx2.Request) -> httpx2.Response:
         nonlocal calls
         calls += 1
-        return _chat_response(json.dumps({"exercise": "pushup"}))
-
-    with httpx2.Client(transport=httpx2.MockTransport(handler)) as client:
-        detection = detect_with_llm_fallback(
-            _squat_track(),
-            api_key="secret-key",
-            base_url="https://llm.example.test/v1",
-            model="test-model",
-            client=client,
+        return _chat_response(
+            json.dumps(
+                {
+                    "exercise": "none",
+                    "confidence": 0.2,
+                    "reason": "the person is standing still",
+                }
+            )
         )
-
-    assert calls == 0
-    assert detection.name == "squat"
-
-
-def test_llm_fallback_accepts_fenced_json() -> None:
-    def handler(request: httpx2.Request) -> httpx2.Response:
-        return _chat_response('```json\n{"exercise": "pullup"}\n```')
-
-    with httpx2.Client(transport=httpx2.MockTransport(handler)) as client:
-        detection = detect_with_llm_fallback(
-            _ambiguous_track(),
-            api_key="secret-key",
-            base_url="https://llm.example.test/v1",
-            model="test-model",
-            client=client,
-        )
-
-    assert detection.name == "pullup"
-
-
-def test_llm_fallback_raises_without_api_key() -> None:
-    with pytest.raises(DetectionError, match="no api key"):
-        detect_with_llm_fallback(
-            _ambiguous_track(),
-            api_key=None,
-            base_url="https://llm.example.test/v1",
-            model="test-model",
-        )
-
-
-def test_llm_fallback_raises_on_none_choice() -> None:
-    def handler(request: httpx2.Request) -> httpx2.Response:
-        return _chat_response(json.dumps({"exercise": "none"}))
 
     with (
         httpx2.Client(transport=httpx2.MockTransport(handler)) as client,
-        pytest.raises(DetectionError, match="reported none"),
+        pytest.raises(DetectionError, match="none of the supported exercises"),
     ):
-        detect_with_llm_fallback(
-            _ambiguous_track(),
+        detect_exercise(
+            _make_track(),
             api_key="secret-key",
             base_url="https://llm.example.test/v1",
             model="test-model",
             client=client,
         )
+
+    assert calls == 1
+
+
+def test_detect_exercise_retries_invalid_json_once(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    captured: list[httpx2.Request] = []
+    answers = [
+        "not json at all",
+        "```json\n" + json.dumps(VALID_ANSWER) + "\n```",
+    ]
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        captured.append(request)
+        return _chat_response(answers[len(captured) - 1])
+
+    with (
+        caplog.at_level(logging.WARNING),
+        httpx2.Client(transport=httpx2.MockTransport(handler)) as client,
+    ):
+        detection = detect_exercise(
+            _make_track(),
+            api_key="secret-key",
+            base_url="https://llm.example.test/v1",
+            model="test-model",
+            client=client,
+        )
+
+    assert detection.name == "squat"
+    assert len(captured) == 2
+    assert captured[0].headers["x-opencode-session"] == captured[1].headers["x-opencode-session"]
+    assert "secret-key" not in caplog.text
+
+
+def test_detect_exercise_raises_after_two_invalid_attempts() -> None:
+    captured: list[httpx2.Request] = []
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        captured.append(request)
+        return _chat_response("not json")
+
+    with (
+        httpx2.Client(transport=httpx2.MockTransport(handler)) as client,
+        pytest.raises(DetectionError, match="after 2 attempts"),
+    ):
+        detect_exercise(
+            _make_track(),
+            api_key="secret-key",
+            base_url="https://llm.example.test/v1",
+            model="test-model",
+            client=client,
+        )
+
+    assert len(captured) == 2
 
 
 @pytest.mark.parametrize(
     "content",
     [
-        "not json",
-        json.dumps({"exercise": "burpee"}),
-        json.dumps({"exercise": 3}),
+        json.dumps(
+            {
+                "exercise": "burpee",
+                "confidence": 0.9,
+                "reason": "jumping movement",
+            }
+        ),
+        json.dumps({"exercise": "squat", "confidence": 1.5, "reason": "hips drop"}),
+        json.dumps({"exercise": "squat", "confidence": 0.5, "reason": ""}),
+        json.dumps({"exercise": "squat", "confidence": 0.5}),
         json.dumps([]),
     ],
 )
-def test_llm_fallback_raises_on_invalid_answer(content: str) -> None:
+def test_detect_exercise_rejects_invalid_answer(content: str) -> None:
+    calls = 0
+
     def handler(request: httpx2.Request) -> httpx2.Response:
+        nonlocal calls
+        calls += 1
         return _chat_response(content)
 
     with (
         httpx2.Client(transport=httpx2.MockTransport(handler)) as client,
-        pytest.raises(DetectionError, match="returned invalid output"),
+        pytest.raises(DetectionError, match="returned invalid output after 2 attempts"),
     ):
-        detect_with_llm_fallback(
-            _ambiguous_track(),
+        detect_exercise(
+            _make_track(),
             api_key="secret-key",
             base_url="https://llm.example.test/v1",
             model="test-model",
             client=client,
         )
 
+    assert calls == 2
 
-def test_llm_fallback_raises_on_http_error() -> None:
+
+@pytest.mark.parametrize("api_key", [None, "", "   "])
+def test_detect_exercise_raises_without_api_key(api_key: str | None) -> None:
+    with pytest.raises(DetectionError) as error:
+        detect_exercise(
+            _make_track(),
+            api_key=api_key,
+            base_url="https://llm.example.test/v1",
+            model="test-model",
+        )
+
+    message = str(error.value)
+    assert "OPENCODE_API_KEY" in message
+    assert "--exercise" in message
+
+
+def test_detect_exercise_raises_on_http_error() -> None:
+    calls = 0
+
     def handler(request: httpx2.Request) -> httpx2.Response:
+        nonlocal calls
+        calls += 1
         return httpx2.Response(500, json={"error": "boom"})
 
     with (
         httpx2.Client(transport=httpx2.MockTransport(handler)) as client,
         pytest.raises(DetectionError, match="http 500"),
     ):
-        detect_with_llm_fallback(
-            _ambiguous_track(),
+        detect_exercise(
+            _make_track(),
             api_key="secret-key",
             base_url="https://llm.example.test/v1",
             model="test-model",
             client=client,
         )
+
+    assert calls == 1

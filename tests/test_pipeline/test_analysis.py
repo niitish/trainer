@@ -178,16 +178,15 @@ def _install_stage_fakes(
             raise ValueError(f"unexpected exercise: {name}")
         return _FakeExercise()
 
-    def fake_detect_with_llm_fallback(
+    def fake_detect_exercise(
         raw_track: PoseTrack,
         *,
         api_key: str | None,
         base_url: str,
         model: str,
         client: object | None = None,
-        min_confidence: float = 0.6,
     ) -> detect.Detection:
-        raise AssertionError("detect_with_llm_fallback must not be called for an override")
+        raise AssertionError("detect_exercise must not be called for an override")
 
     def fake_render_overlay(
         video_path: Path,
@@ -210,7 +209,7 @@ def _install_stage_fakes(
     monkeypatch.setattr(calibrate, "estimate_px_per_cm", fake_estimate_px_per_cm)
     monkeypatch.setattr(exercises, "get_exercise", fake_get_exercise)
     monkeypatch.setattr(overlay, "render_overlay", fake_render_overlay)
-    monkeypatch.setattr(detect, "detect_with_llm_fallback", fake_detect_with_llm_fallback)
+    monkeypatch.setattr(detect, "detect_exercise", fake_detect_exercise)
     return capture
 
 
@@ -276,6 +275,7 @@ def test_analyze_video_writes_artifacts_and_merges_grade(
         "exercise",
         "detected_exercise",
         "detection_confidence",
+        "detection_reason",
         "px_per_cm",
         "scoring",
         "reps",
@@ -285,6 +285,7 @@ def test_analyze_video_writes_artifacts_and_merges_grade(
     assert metrics_payload["exercise"] == "squat"
     assert metrics_payload["detected_exercise"] == "squat"
     assert metrics_payload["detection_confidence"] == 1.0
+    assert metrics_payload["detection_reason"] is None
     assert metrics_payload["px_per_cm"] == 2.0
     assert metrics_payload["scoring"] == _SAMPLE_SCORING
     assert metrics_payload["speed_drop_pct"] == pytest.approx(20.0)
@@ -337,6 +338,7 @@ def test_analyze_video_writes_artifacts_and_merges_grade(
         "exercise",
         "detected_exercise",
         "detection_confidence",
+        "detection_reason",
         "reps",
     }
     assert grade_payload["score"] == 88
@@ -348,6 +350,7 @@ def test_analyze_video_writes_artifacts_and_merges_grade(
     assert grade_payload["exercise"] == "squat"
     assert grade_payload["detected_exercise"] == "squat"
     assert grade_payload["detection_confidence"] == 1.0
+    assert grade_payload["detection_reason"] is None
     assert grade_payload["reps"] == [
         {
             "index": 0,
@@ -461,6 +464,7 @@ def test_analyze_video_uses_fallback_grade_without_api_key(
         "exercise",
         "detected_exercise",
         "detection_confidence",
+        "detection_reason",
         "reps",
     }
     assert grade_payload["score"] == 85
@@ -643,14 +647,13 @@ def test_analyze_video_auto_detects_exercise_when_not_given(
     capture = _install_stage_fakes(monkeypatch, _sample_reps())
     detect_calls: list[dict[str, object]] = []
 
-    def fake_detect_with_llm_fallback(
+    def fake_detect_exercise(
         track: PoseTrack,
         *,
         api_key: str | None,
         base_url: str,
         model: str,
         client: object | None = None,
-        min_confidence: float = 0.6,
     ) -> detect.Detection:
         detect_calls.append(
             {
@@ -663,10 +666,10 @@ def test_analyze_video_auto_detects_exercise_when_not_given(
         return detect.Detection(
             name="squat",
             confidence=0.82,
-            features={"torso_angle_deg": 70.0},
+            reason="knees and hips cycle while the torso stays upright",
         )
 
-    monkeypatch.setattr(detect, "detect_with_llm_fallback", fake_detect_with_llm_fallback)
+    monkeypatch.setattr(detect, "detect_exercise", fake_detect_exercise)
 
     def fake_grade_set(
         metrics: dict[str, object],
@@ -705,12 +708,18 @@ def test_analyze_video_auto_detects_exercise_when_not_given(
     assert metrics_payload["exercise"] == "squat"
     assert metrics_payload["detected_exercise"] == "squat"
     assert metrics_payload["detection_confidence"] == pytest.approx(0.82)
+    assert metrics_payload["detection_reason"] == (
+        "knees and hips cycle while the torso stays upright"
+    )
     grade_payload: dict[str, object] = json.loads(
         (job_dir / "grade.json").read_text(encoding="utf-8")
     )
     assert grade_payload["exercise"] == "squat"
     assert grade_payload["detected_exercise"] == "squat"
     assert grade_payload["detection_confidence"] == pytest.approx(0.82)
+    assert grade_payload["detection_reason"] == (
+        "knees and hips cycle while the torso stays upright"
+    )
     fractions = [fraction for fraction, _stage in progress]
     assert fractions == sorted(fractions)
     assert [stage for _fraction, stage in progress] == [
@@ -733,19 +742,22 @@ def test_analyze_video_override_skips_detection(
     _install_stage_fakes(monkeypatch, _sample_reps())
     detect_calls: list[PoseTrack] = []
 
-    def fake_detect_with_llm_fallback(
+    def fake_detect_exercise(
         track: PoseTrack,
         *,
         api_key: str | None,
         base_url: str,
         model: str,
         client: object | None = None,
-        min_confidence: float = 0.6,
     ) -> detect.Detection:
         detect_calls.append(track)
-        return detect.Detection(name="pullup", confidence=0.4)
+        return detect.Detection(
+            name="pullup",
+            confidence=0.4,
+            reason="elbows cycle with wrists overhead",
+        )
 
-    monkeypatch.setattr(detect, "detect_with_llm_fallback", fake_detect_with_llm_fallback)
+    monkeypatch.setattr(detect, "detect_exercise", fake_detect_exercise)
     job_dir = tmp_path / JOB_DIR_NAME
     analysis.analyze_video(
         tmp_path / "clip.mp4",
@@ -764,6 +776,7 @@ def test_analyze_video_override_skips_detection(
     assert metrics_payload["exercise"] == "squat"
     assert metrics_payload["detected_exercise"] == "squat"
     assert metrics_payload["detection_confidence"] == 1.0
+    assert metrics_payload["detection_reason"] is None
 
 
 def test_analyze_video_propagates_detection_error(
@@ -779,11 +792,10 @@ def test_analyze_video_propagates_detection_error(
         base_url: str,
         model: str,
         client: object | None = None,
-        min_confidence: float = 0.6,
     ) -> detect.Detection:
         raise detect.DetectionError("could not tell which exercise this is")
 
-    monkeypatch.setattr(detect, "detect_with_llm_fallback", failing_detect)
+    monkeypatch.setattr(detect, "detect_exercise", failing_detect)
     job_dir = tmp_path / JOB_DIR_NAME
 
     with pytest.raises(ValueError, match="could not tell which exercise this is"):

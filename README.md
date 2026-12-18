@@ -37,7 +37,7 @@ uv run uvicorn app.main:app
 
 Open http://127.0.0.1:8000. Upload a video and the pipeline auto-detects the exercise, processes the job in the background, and the page polls until the overlay and rep report are ready. FastAPI docs at `/docs`.
 
-Exercise detection runs rules on the smoothed pose track (torso angle, wrist and hip height, knee and elbow angle ranges). When the margin between the best and second-best exercise is below the confidence threshold, it asks the configured LLM using only the feature numbers. If the exercise still cannot be determined, the job fails instead of guessing.
+Exercise detection sends raw pose landmarks over time to the configured LLM: image size, fps, duration, a landmark-name legend, and all 33 landmarks sampled to about 3 frames per second (capped at 40 frames, with missing values as null). The model reasons from the motion and returns the exercise name, confidence and a short reason using the same client and session header as grading. Detection requires `OPENCODE_API_KEY`; without a key, pass `--exercise` (or the `exercise` form field) to skip detection. If the model returns `none`, invalid output after one retry, or the request fails, the job fails instead of guessing.
 
 API routes:
 
@@ -46,7 +46,7 @@ API routes:
 - `GET /api/jobs/{job_id}` -> `status`, `progress`, `stage`, `error`, `exercise` (the override or `null`), `detected_exercise`, `detection_confidence`, and the grade `result` when done
 - `GET /api/jobs/{job_id}/overlay` -> overlay mp4
 
-Per-job artifacts live in `jobs/<job_id>/`: `landmarks.json`, `metrics.json`, `grade.json`, `overlay.mp4`, plus job metadata. `metrics.json` and `grade.json` include `exercise`, `detected_exercise`, and `detection_confidence` (1.0 when an override was supplied).
+Per-job artifacts live in `jobs/<job_id>/`: `landmarks.json`, `metrics.json`, `grade.json`, `overlay.mp4`, plus job metadata. `metrics.json` and `grade.json` include `exercise`, `detected_exercise`, `detection_confidence`, and `detection_reason` (1.0 confidence and null reason when an override was supplied).
 
 ### CLI
 
@@ -55,7 +55,7 @@ uv run python -m trainer videos/squat.mp4
 uv run python -m trainer videos/clip.mp4 --exercise pushup --out jobs/my-run
 ```
 
-The exercise is auto-detected from the video when `--exercise` is omitted; pass `--exercise` to override detection. The detected exercise and confidence are printed with the report. Output defaults to `jobs/cli-<video-stem>`, including `landmarks.json`, `metrics.json`, `grade.json`, and `overlay.mp4`.
+The exercise is auto-detected from the video with the LLM when `--exercise` is omitted; pass `--exercise` to override detection and skip the detection call (required when `OPENCODE_API_KEY` is not set). The detected exercise and confidence are printed with the report. Output defaults to `jobs/cli-<video-stem>`, including `landmarks.json`, `metrics.json`, `grade.json`, and `overlay.mp4`.
 
 ## How scores are assigned
 
@@ -106,7 +106,7 @@ pipeline/             processing library (no app imports, no env reads)
   ingest.py           ffprobe + ffmpeg decode
   pose.py             MediaPipe Pose Landmarker per frame (PoseTrack + landmarks.json)
   smooth.py           landmark smoothing, visibility filtering, joint angles
-  detect.py           auto-detect exercise from smoothed track features (+ LLM fallback)
+  detect.py           auto-detect exercise from raw landmarks via the LLM
   calibrate.py        pixel-to-cm estimation and speed
   reps.py             shared rep splitter on joint-angle peaks/valleys
   exercises/          per-exercise rep scoring (squat, pushup, pullup)
@@ -136,6 +136,7 @@ uv run pytest
 - Single person only; occlusion, loose clothing, or bad lighting degrade landmarks.
 - Frames are sampled at up to 15 fps for analysis, so very fast reps can be missed; no reps detected fails the job.
 - The pull-up bar is not detected directly, only inferred from wrists.
+- LLM exercise detection needs network access and a valid key; without a key the user must pass `--exercise` to skip detection. Invalid answers are retried once, then the job fails.
 - LLM grading needs network access and a valid key; errors fall back to the rule-based grade. The fallback is deterministic and builds coaching text from the rule issues, measured values and targets, but it is terser than the LLM coach.
 - Pixel-to-cm calibration assumes an adult body (~170 cm) and standing proportions, so absolute speeds are approximate.
 - Overlay rendering re-encodes with FFmpeg `libx264`, so FFmpeg must be installed with that encoder; long clips can take a while to process.

@@ -34,17 +34,18 @@ Starting point: empty repo, Python 3.12 and ffmpeg installed. Sample clips will 
 15. Tests on your clips, README with run steps
 
 ## Auto-detect exercise
-Replaces the exercise dropdown. The pipeline decides which exercise a clip shows.
-- pipeline/detect.py: `detect_exercise(track) -> Detection` (name, confidence, features) from the smoothed pose track
-- Features: torso angle from horizontal, wrists above shoulders, hip height range, knee and elbow angle ranges
-- Rules: horizontal torso plus elbow cycling is push-up; hands above head on a bar plus elbow cycling is pull-up; upright torso plus knee cycling is squat
-- Confidence is the margin between best and second-best score; if below a threshold, ask the LLM with only the feature numbers (no frames), same client and session header as grading
-- Still unsure: fail with "could not tell which exercise this is", never guess silently
-- analyze_video takes an optional exercise_name override (CLI --exercise, tests); POST /api/jobs treats an `exercise` field as an override, not required
-- metrics.json, grade.json and the job response gain detected_exercise and detection_confidence; job stages gain a "detect" step
+Replaces the exercise dropdown. The pipeline asks the LLM which exercise a clip shows from raw landmarks.
+- pipeline/detect.py: `detect_exercise(track, *, api_key, base_url, model, client=None) -> Detection` (name, confidence, reason) from the smoothed pose track; no hand-written rules
+- Request payload built from the track: image size, fps, duration, a landmark-name legend, and all 33 landmarks (x, y rounded to 2 decimals, visibility to 1 decimal, missing values as null) sampled to about 3 fps and capped at 40 frames
+- System prompt tells the model it receives raw MediaPipe landmarks over time (y grows downward), asks it to reason from the motion and return json only `{"exercise": "squat|pushup|pullup|none", "confidence": 0..1, "reason": "one short sentence"}`
+- Same request mechanics as grading: bearer key, `x-opencode-session` header, user agent, json `response_format`, retry once on invalid json, strip code fences
+- Validate with pydantic; `none`, an invalid exercise name, a missing api key, or an http failure raises DetectionError with an actionable message (missing key says to set OPENCODE_API_KEY or pass --exercise)
+- analyze_video takes an optional exercise_name override (CLI --exercise, tests); an override skips detection entirely and keeps confidence 1.0
+- metrics.json, grade.json and the job response gain detected_exercise, detection_confidence and detection_reason; job stages gain a "detect" step
 - web: remove the exercise select, show the detected exercise on the result
-- Done when all nine sample clips are detected correctly (misses reported with their feature values)
-- Risks: front and back views weaken torso features; a pull-up clip starting mid-rep can confuse wrist rules; unsupported exercises are rejected by a minimum-confidence gate
+- No api key means the user must pass --exercise; detection never falls back to hand-written rules
+- Done when the sample clips are detected correctly by the LLM
+- Risks: the model mislabels a clip or answers none; invalid output is retried once then rejected; request size stays small by sampling to about 3 fps and capping at 40 frames
 
 ## Open questions
 - Exercise detection: decided, auto-detect from the video (see "Auto-detect exercise"); no dropdown in the UI

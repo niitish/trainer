@@ -89,6 +89,7 @@ def _scoring_payload(rules: tuple[Rule, ...]) -> dict[str, object]:
 def _build_metrics(
     exercise_name: str,
     detection_confidence: float,
+    detection_reason: str | None,
     px_per_cm: float,
     rep_metrics: list[RepMetrics],
     rules: tuple[Rule, ...],
@@ -116,6 +117,7 @@ def _build_metrics(
         "exercise": exercise_name,
         "detected_exercise": exercise_name,
         "detection_confidence": detection_confidence,
+        "detection_reason": detection_reason,
         "px_per_cm": float(px_per_cm),
         "scoring": _scoring_payload(rules),
         "reps": reps_payload,
@@ -153,6 +155,7 @@ def _build_grade_payload(
     *,
     exercise_name: str,
     detection_confidence: float,
+    detection_reason: str | None,
 ) -> dict[str, object]:
     feedback_by_index = {feedback.rep_index: feedback for feedback in set_grade.reps}
     reps_payload: list[dict[str, object]] = []
@@ -194,6 +197,7 @@ def _build_grade_payload(
         "exercise": exercise_name,
         "detected_exercise": exercise_name,
         "detection_confidence": detection_confidence,
+        "detection_reason": detection_reason,
         "reps": reps_payload,
     }
 
@@ -248,7 +252,7 @@ def analyze_video(
 
     if exercise_name is None:
         _report_progress(on_progress, 0.55, "detect")
-        detection = detect.detect_with_llm_fallback(
+        detection = detect.detect_exercise(
             track,
             api_key=api_key,
             base_url=base_url,
@@ -256,9 +260,11 @@ def analyze_video(
         )
         resolved_exercise_name = detection.name
         detection_confidence = _clamp_confidence(detection.confidence)
+        detection_reason: str | None = detection.reason
     else:
         resolved_exercise_name = exercise_name
         detection_confidence = 1.0
+        detection_reason = None
 
     exercise = exercises.get_exercise(resolved_exercise_name)
 
@@ -276,6 +282,7 @@ def analyze_video(
     metrics = _build_metrics(
         resolved_exercise_name,
         detection_confidence,
+        detection_reason,
         px_per_cm,
         rep_metrics,
         exercise.rules,
@@ -290,6 +297,7 @@ def analyze_video(
         exercise.rules,
         exercise_name=resolved_exercise_name,
         detection_confidence=detection_confidence,
+        detection_reason=detection_reason,
     )
     _write_json(job_dir / "grade.json", grade_payload)
 
