@@ -2,6 +2,7 @@
 
 import json
 import logging
+import uuid
 from numbers import Real
 
 import httpx2
@@ -12,6 +13,7 @@ logger = logging.getLogger(__name__)
 MIN_SCORE = 0
 MAX_SCORE = 100
 REQUEST_TIMEOUT_S = 60.0
+USER_AGENT = "ai-personal-trainer/0.1"
 
 
 class GradingError(RuntimeError):
@@ -101,6 +103,7 @@ def _request_grade(
     api_key: str,
     model: str,
     metrics: dict[str, object],
+    session_id: str,
 ) -> SetGrade:
     """call the chat completions endpoint and validate the returned grade."""
     body: dict[str, object] = {
@@ -112,7 +115,12 @@ def _request_grade(
         "response_format": {"type": "json_object"},
         "temperature": 0,
     }
-    headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
+    headers = {
+        "Authorization": f"Bearer {api_key}",
+        "Content-Type": "application/json",
+        "User-Agent": USER_AGENT,
+        "x-opencode-session": session_id,
+    }
     try:
         response = client.post(url, headers=headers, json=body)
         response.raise_for_status()
@@ -135,13 +143,14 @@ def _grade_with_client(
     api_key: str,
     model: str,
     metrics: dict[str, object],
+    session_id: str,
 ) -> SetGrade:
     """attempt grading twice when the model output is invalid."""
     attempts = 2
     last_error = "unknown error"
     for attempt in range(1, attempts + 1):
         try:
-            return _request_grade(client, url, api_key, model, metrics)
+            return _request_grade(client, url, api_key, model, metrics, session_id)
         except ValueError as exc:
             last_error = str(exc)
             logger.warning(
@@ -164,11 +173,12 @@ def grade_set(
     if not api_key:
         raise GradingError("grading api key is empty; pass an api key or use fallback_grade")
     url = f"{base_url.rstrip('/')}/chat/completions"
+    session_id = uuid.uuid4().hex
     if client is not None:
-        return _grade_with_client(client, url, api_key, model, metrics)
+        return _grade_with_client(client, url, api_key, model, metrics, session_id)
     timeout = httpx2.Timeout(REQUEST_TIMEOUT_S)
     with httpx2.Client(timeout=timeout) as owned_client:
-        return _grade_with_client(owned_client, url, api_key, model, metrics)
+        return _grade_with_client(owned_client, url, api_key, model, metrics, session_id)
 
 
 def _is_number(value: object) -> bool:
