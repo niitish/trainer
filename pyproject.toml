@@ -1,0 +1,44 @@
+[project]
+name = "trainer"
+version = "0.1.0"
+description = "ai personal trainer: per-rep form grading from workout videos"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "fastapi>=0.168.3",
+    "httpx2>=2.18.1",
+    "mediapipe>=1.4.0",
+    "numpy>=2.5.5",
+    "opencv-contrib-python>=5.1.0.95",
+    "pydantic-settings>=2.16.4",
+    "python-multipart>=0.0.36",
+    "uvicorn[standard]>=0.58.0",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+addopts = "-q"
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+src = ["app", "pipeline", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM", "RUF"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["app", "pipeline", "trainer"]
+
+[tool.mypy]
+python_version = "3.12"
+strict = true
+files = ["app", "pipeline", "tests", "trainer.py"]
+
+[dependency-groups]
+dev = [
+    "mypy>=2.5.0",
+    "pytest>=9.2.0",
+    "ruff>=0.17.8",
+]

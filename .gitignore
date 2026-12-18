@@ -1,0 +1,26 @@
+# python
+__pycache__/
+*.py[cod]
+.venv/
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# environment
+.env
+
+# runtime data
+jobs/*
+!jobs/.gitkeep
+videos/*
+!videos/.gitkeep
+
+# model weights
+models/*
+!models/.gitkeep
+
+# editors / os
+.DS_Store
+.idea/
+.vscode/
