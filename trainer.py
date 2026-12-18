@@ -36,6 +36,8 @@ class _RepSummary:
 class _GradeSummary:
     score: int
     summary: str
+    detected_exercise: str
+    detection_confidence: float
     coaching: list[str]
     scoring: list[_RuleSummary]
     reps: list[_RepSummary]
@@ -51,7 +53,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--exercise",
         choices=EXERCISE_NAMES,
         default=None,
-        help="Exercise to analyze (defaults to guessing from the filename).",
+        help="Exercise override (defaults to auto-detecting from the video).",
     )
     parser.add_argument(
         "--out",
@@ -65,14 +67,6 @@ def build_parser() -> argparse.ArgumentParser:
 def get_settings() -> Settings:
     """read app settings lazily through the config module."""
     return config.get_settings()
-
-
-def _guess_exercise(video_path: Path) -> str | None:
-    stem = video_path.stem.lower()
-    for name in EXERCISE_NAMES:
-        if name in stem:
-            return name
-    return None
 
 
 def _as_dict(value: object, name: str) -> dict[str, object]:
@@ -166,6 +160,8 @@ def _load_grade(grade_path: Path) -> _GradeSummary:
     return _GradeSummary(
         score=_as_int(payload.get("score"), "score"),
         summary=_as_str(payload.get("summary"), "summary"),
+        detected_exercise=_as_str(payload.get("detected_exercise"), "detected_exercise"),
+        detection_confidence=_as_float(payload.get("detection_confidence"), "detection_confidence"),
         coaching=_as_str_list(raw_coaching, "coaching"),
         scoring=_load_scoring(payload),
         reps=reps,
@@ -193,16 +189,6 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 1
 
     exercise_name: str | None = args.exercise
-    if exercise_name is None:
-        exercise_name = _guess_exercise(video_path)
-    if exercise_name is None:
-        valid_names = ", ".join(EXERCISE_NAMES)
-        print(
-            f"error: could not guess exercise from {video_path.name!r}; "
-            f"pass --exercise with one of: {valid_names}"
-        )
-        return 2
-
     settings = get_settings()
     out_dir: Path = (
         args.out if args.out is not None else settings.jobs_dir / f"cli-{video_path.stem}"
@@ -226,8 +212,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         analysis.analyze_video(
             video_path,
-            exercise_name,
             out_dir,
+            exercise_name=exercise_name,
             model_path=settings.pose_model_path,
             api_key=api_key,
             base_url=settings.opencode_base_url,
@@ -239,6 +225,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(f"error: {error}")
         return 1
 
+    print(
+        f"detected exercise: {grade.detected_exercise} "
+        f"(confidence {grade.detection_confidence:.2f})"
+    )
     print(f"Score: {grade.score}/100")
     print(f"Summary: {grade.summary}")
     if grade.coaching:

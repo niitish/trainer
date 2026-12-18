@@ -20,12 +20,14 @@ from app.services.jobs import (
     get_overlay_path,
     run_job,
 )
-from pipeline import ingest
+from pipeline import detect, ingest
 from pipeline.ingest import VideoInfo
 
 SAMPLE_GRADE: dict[str, object] = {
     "score": 88,
     "summary": "solid set",
+    "detected_exercise": "pushup",
+    "detection_confidence": 1.0,
     "strengths": ["good depth"],
     "issues": [],
     "reps": [
@@ -75,9 +77,9 @@ def _make_fake_analyze(
 ) -> AnalyzeVideo:
     def fake_analyze(
         video_path: Path,
-        exercise_name: str,
         job_dir: Path,
         *,
+        exercise_name: str | None = None,
         model_path: Path,
         api_key: str | None,
         base_url: str,
@@ -122,6 +124,8 @@ def test_create_job_writes_generated_input_and_queued_metadata(
         "stage": "queued",
         "error": None,
         "exercise": "squat",
+        "detected_exercise": None,
+        "detection_confidence": None,
     }
 
 
@@ -144,6 +148,17 @@ def test_create_job_rejects_unknown_exercise(valid_probe: None, settings: Settin
     assert not settings.jobs_dir.exists()
 
 
+def test_create_job_accepts_missing_exercise_override(
+    valid_probe: None,
+    settings: Settings,
+) -> None:
+    job_id = create_job(b"video bytes", None, settings)
+    metadata = _read_json(settings.jobs_dir / job_id / "job.json")
+    assert metadata["exercise"] is None
+    assert metadata["detected_exercise"] is None
+    assert metadata["detection_confidence"] is None
+
+
 def test_get_job_returns_queued_state_without_result(
     valid_probe: None,
     settings: Settings,
@@ -152,7 +167,34 @@ def test_get_job_returns_queued_state_without_result(
     snapshot = get_job(job_id, settings)
     assert snapshot.status == "queued"
     assert snapshot.progress == 0.0
+    assert snapshot.exercise == "pushup"
+    assert snapshot.detected_exercise is None
+    assert snapshot.detection_confidence is None
     assert snapshot.result is None
+
+
+def test_get_job_reads_old_metadata_with_string_exercise(
+    valid_probe: None,
+    settings: Settings,
+) -> None:
+    job_id = "a" * 32
+    job_dir = settings.jobs_dir / job_id
+    job_dir.mkdir(parents=True)
+    old_metadata: dict[str, object] = {
+        "status": "queued",
+        "progress": 0.0,
+        "stage": "queued",
+        "error": None,
+        "exercise": "squat",
+    }
+    (job_dir / "job.json").write_text(json.dumps(old_metadata), encoding="utf-8")
+
+    snapshot = get_job(job_id, settings)
+
+    assert snapshot.status == "queued"
+    assert snapshot.exercise == "squat"
+    assert snapshot.detected_exercise is None
+    assert snapshot.detection_confidence is None
 
 
 def test_get_job_rejects_unknown_and_non_hex_ids(settings: Settings) -> None:
@@ -176,8 +218,13 @@ def test_run_job_records_progress_and_finishes(valid_probe: None, settings: Sett
     assert metadata["status"] == "done"
     assert metadata["progress"] == 1.0
     assert metadata["error"] is None
+    assert metadata["detected_exercise"] == "pushup"
+    assert metadata["detection_confidence"] == 1.0
     snapshot = get_job(job_id, settings)
     assert snapshot.status == "done"
+    assert snapshot.exercise == "pushup"
+    assert snapshot.detected_exercise == "pushup"
+    assert snapshot.detection_confidence == 1.0
     assert snapshot.result == SAMPLE_GRADE
 
     job_dir = settings.jobs_dir / job_id
@@ -188,6 +235,68 @@ def test_run_job_records_progress_and_finishes(valid_probe: None, settings: Sett
     assert calls[0]["api_key"] == "test-key"
     assert calls[0]["base_url"] == settings.opencode_base_url
     assert calls[0]["model"] == settings.opencode_model
+
+
+def test_run_job_auto_detect_records_detected_exercise(
+    valid_probe: None,
+    settings: Settings,
+) -> None:
+    job_id = create_job(b"video bytes", None, settings)
+    calls: list[dict[str, object]] = []
+
+    def fake_analyze(
+        video_path: Path,
+        job_dir: Path,
+        *,
+        exercise_name: str | None = None,
+        model_path: Path,
+        api_key: str | None,
+        base_url: str,
+        model: str,
+        on_progress: Callable[[float, str], None] | None = None,
+    ) -> None:
+        calls.append({"exercise_name": exercise_name})
+        grade: dict[str, object] = {
+            **SAMPLE_GRADE,
+            "detected_exercise": "pullup",
+            "detection_confidence": 0.82,
+        }
+        (job_dir / "grade.json").write_text(json.dumps(grade), encoding="utf-8")
+
+    run_job(job_id, settings, analyze=fake_analyze)
+
+    assert calls == [{"exercise_name": None}]
+    metadata = _read_json(settings.jobs_dir / job_id / "job.json")
+    assert metadata["exercise"] is None
+    assert metadata["detected_exercise"] == "pullup"
+    assert metadata["detection_confidence"] == 0.82
+    snapshot = get_job(job_id, settings)
+    assert snapshot.exercise is None
+    assert snapshot.detected_exercise == "pullup"
+    assert snapshot.detection_confidence == 0.82
+
+
+def test_run_job_records_detection_failure(
+    valid_probe: None,
+    settings: Settings,
+) -> None:
+    job_id = create_job(b"video bytes", None, settings)
+    calls: list[dict[str, object]] = []
+    fake_analyze = _make_fake_analyze(
+        calls,
+        error=detect.DetectionError("could not tell which exercise this is"),
+    )
+
+    run_job(job_id, settings, analyze=fake_analyze)
+
+    metadata = _read_json(settings.jobs_dir / job_id / "job.json")
+    assert metadata["status"] == "failed"
+    assert metadata["stage"] == "failed"
+    assert metadata["error"] == "could not process video"
+    snapshot = get_job(job_id, settings)
+    assert snapshot.status == "failed"
+    assert snapshot.error == "could not process video"
+    assert snapshot.result is None
 
 
 def test_run_job_records_safe_failure_and_logs(

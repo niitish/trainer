@@ -2,7 +2,7 @@
 
 Upload a workout video and get per-rep form grades, timestamped feedback, and a browser-playable skeleton overlay.
 
-v1 exercises: squat, push-up, pull-up. Rule-based exercise modules split the video into reps and score depth, form, and tempo from pose metrics. An optional LLM call (`OPENCODE_API_KEY`) turns the metrics into a set grade, summary, strengths, issues, and per-rep cues. Without a key (or if the LLM call fails), grading falls back to a deterministic rule-based grade derived from rep scores.
+v1 exercises: squat, push-up, pull-up. The pipeline auto-detects which exercise a clip shows, splits the video into reps, and scores depth, form, and tempo from pose metrics. An optional LLM call (`OPENCODE_API_KEY`) turns the metrics into a set grade, summary, strengths, issues, and per-rep cues. Without a key (or if the LLM call fails), grading falls back to a deterministic rule-based grade derived from rep scores.
 
 See [STYLE.md](STYLE.md) for conventions and [PLAN.md](PLAN.md) for the roadmap.
 
@@ -35,16 +35,18 @@ Optional overrides in `.env`: `OPENCODE_BASE_URL` (default `https://opencode.ai/
 uv run uvicorn app.main:app
 ```
 
-Open http://127.0.0.1:8000. Upload a video, pick the exercise, and the page polls the job until the overlay and rep report are ready. FastAPI docs at `/docs`.
+Open http://127.0.0.1:8000. Upload a video and the pipeline auto-detects the exercise, processes the job in the background, and the page polls until the overlay and rep report are ready. FastAPI docs at `/docs`.
+
+Exercise detection runs rules on the smoothed pose track (torso angle, wrist and hip height, knee and elbow angle ranges). When the margin between the best and second-best exercise is below the confidence threshold, it asks the configured LLM using only the feature numbers. If the exercise still cannot be determined, the job fails instead of guessing.
 
 API routes:
 
 - `GET /api/health`
-- `POST /api/jobs` (multipart `file` + form `exercise`: `squat`, `pushup`, or `pullup`) -> returns `job_id`
-- `GET /api/jobs/{job_id}` -> status, progress, stage, error, and grade result when done
+- `POST /api/jobs` (multipart `file`, optional form `exercise`: `squat`, `pushup`, or `pullup` as an override) -> returns `job_id`
+- `GET /api/jobs/{job_id}` -> `status`, `progress`, `stage`, `error`, `exercise` (the override or `null`), `detected_exercise`, `detection_confidence`, and the grade `result` when done
 - `GET /api/jobs/{job_id}/overlay` -> overlay mp4
 
-Per-job artifacts live in `jobs/<job_id>/`: `landmarks.json`, `metrics.json`, `grade.json`, `overlay.mp4`, plus job metadata.
+Per-job artifacts live in `jobs/<job_id>/`: `landmarks.json`, `metrics.json`, `grade.json`, `overlay.mp4`, plus job metadata. `metrics.json` and `grade.json` include `exercise`, `detected_exercise`, and `detection_confidence` (1.0 when an override was supplied).
 
 ### CLI
 
@@ -53,7 +55,7 @@ uv run python -m trainer videos/squat.mp4
 uv run python -m trainer videos/clip.mp4 --exercise pushup --out jobs/my-run
 ```
 
-The exercise is guessed from the filename when `--exercise` is omitted. Output defaults to `jobs/cli-<video-stem>`, including `landmarks.json`, `metrics.json`, `grade.json`, and `overlay.mp4`.
+The exercise is auto-detected from the video when `--exercise` is omitted; pass `--exercise` to override detection. The detected exercise and confidence are printed with the report. Output defaults to `jobs/cli-<video-stem>`, including `landmarks.json`, `metrics.json`, `grade.json`, and `overlay.mp4`.
 
 ## How scores are assigned
 
@@ -104,6 +106,7 @@ pipeline/             processing library (no app imports, no env reads)
   ingest.py           ffprobe + ffmpeg decode
   pose.py             MediaPipe Pose Landmarker per frame (PoseTrack + landmarks.json)
   smooth.py           landmark smoothing, visibility filtering, joint angles
+  detect.py           auto-detect exercise from smoothed track features (+ LLM fallback)
   calibrate.py        pixel-to-cm estimation and speed
   reps.py             shared rep splitter on joint-angle peaks/valleys
   exercises/          per-exercise rep scoring (squat, pushup, pullup)

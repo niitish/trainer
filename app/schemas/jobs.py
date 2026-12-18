@@ -76,5 +76,7 @@ class JobResponse(BaseModel):
     progress: float
     stage: str
     error: str | None
-    exercise: ExerciseName
+    exercise: str | None
+    detected_exercise: str | None
+    detection_confidence: float | None
     result: GradeResult | None

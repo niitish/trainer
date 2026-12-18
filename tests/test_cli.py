@@ -16,7 +16,7 @@ from pipeline import analysis
 @dataclass(frozen=True)
 class _AnalysisCall:
     video_path: Path
-    exercise_name: str
+    exercise_name: str | None
     job_dir: Path
     model_path: Path
     api_key: str | None
@@ -40,9 +40,9 @@ def _install_fake_analysis(monkeypatch: pytest.MonkeyPatch) -> list[_AnalysisCal
 
     def fake_analyze_video(
         video_path: Path,
-        exercise_name: str,
         job_dir: Path,
         *,
+        exercise_name: str | None = None,
         model_path: Path,
         api_key: str | None,
         base_url: str,
@@ -73,6 +73,8 @@ def _install_fake_analysis(monkeypatch: pytest.MonkeyPatch) -> list[_AnalysisCal
         grade: dict[str, object] = {
             "score": 88,
             "summary": "solid set",
+            "detected_exercise": exercise_name if exercise_name is not None else "squat",
+            "detection_confidence": 1.0 if exercise_name is not None else 0.82,
             "strengths": ["good depth"],
             "issues": ["keep chest up"],
             "coaching": ["brace harder before each rep", "keep the 1.6 s tempo"],
@@ -119,7 +121,7 @@ def _install_fake_analysis(monkeypatch: pytest.MonkeyPatch) -> list[_AnalysisCal
     return calls
 
 
-def test_cli_guesses_exercise_and_uses_default_out_dir(
+def test_cli_auto_detects_exercise_and_uses_default_out_dir(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
@@ -135,7 +137,7 @@ def test_cli_guesses_exercise_and_uses_default_out_dir(
     assert len(calls) == 1
     call = calls[0]
     assert call.video_path == video_path
-    assert call.exercise_name == "squat"
+    assert call.exercise_name is None
     assert call.job_dir == tmp_path / "jobs" / "cli-my-squat-clip"
     assert call.model_path == tmp_path / "pose.task"
     assert call.api_key == "test-key"
@@ -148,6 +150,7 @@ def test_cli_guesses_exercise_and_uses_default_out_dir(
     ]
     output = capsys.readouterr().out
     assert "probe+decode" in output
+    assert "detected exercise: squat (confidence 0.82)" in output
     assert "Score: 88/100" in output
     assert "Summary: solid set" in output
     assert "brace harder before each rep" in output
@@ -181,26 +184,9 @@ def test_cli_uses_explicit_exercise_and_out_dir(
     assert calls[0].exercise_name == "pushup"
     assert calls[0].job_dir == out_dir
     assert out_dir.is_dir()
-    assert "Score: 88/100" in capsys.readouterr().out
-
-
-def test_cli_errors_when_exercise_cannot_be_guessed(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    video_path = tmp_path / "workout.mp4"
-    video_path.write_bytes(b"fake-video")
-    monkeypatch.setattr(trainer, "get_settings", lambda: _fake_settings(tmp_path))
-    calls = _install_fake_analysis(monkeypatch)
-
-    exit_code = trainer.main([str(video_path)])
-
-    assert exit_code == 2
-    assert calls == []
     output = capsys.readouterr().out
-    assert "--exercise" in output
-    assert "squat, pushup, pullup" in output
+    assert "detected exercise: pushup (confidence 1.00)" in output
+    assert "Score: 88/100" in output
 
 
 def test_cli_errors_when_video_is_missing(
@@ -224,9 +210,9 @@ def test_cli_returns_error_when_analysis_fails(
 
     def failing_analyze_video(
         video_path: Path,
-        exercise_name: str,
         job_dir: Path,
         *,
+        exercise_name: str | None = None,
         model_path: Path,
         api_key: str | None,
         base_url: str,

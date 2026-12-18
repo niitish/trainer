@@ -17,8 +17,8 @@ router = APIRouter(tags=["jobs"])
 def create_job(
     background_tasks: BackgroundTasks,
     file: Annotated[UploadFile, File()],
-    exercise: Annotated[str, Form()],
     settings: Annotated[Settings, Depends(get_settings)],
+    exercise: Annotated[str | None, Form()] = None,
 ) -> JobCreateResponse:
     file_data = file.file.read()
     try:
@@ -48,6 +48,8 @@ def get_job(
         stage=snapshot.stage,
         error=snapshot.error,
         exercise=snapshot.exercise,
+        detected_exercise=snapshot.detected_exercise,
+        detection_confidence=snapshot.detection_confidence,
         result=result,
     )
 

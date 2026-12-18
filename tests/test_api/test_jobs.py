@@ -13,7 +13,7 @@ from pydantic import SecretStr
 from app.core.config import Settings, get_settings
 from app.main import app
 from app.services import jobs as jobs_service
-from pipeline import ingest
+from pipeline import detect, ingest
 from pipeline.ingest import VideoInfo
 
 SAMPLE_GRADE: dict[str, object] = {
@@ -83,9 +83,9 @@ def _install_fake_analyze(
 
     def fake_analyze(
         video_path: Path,
-        exercise_name: str,
         job_dir: Path,
         *,
+        exercise_name: str | None = None,
         model_path: Path,
         api_key: str | None,
         base_url: str,
@@ -98,7 +98,12 @@ def _install_fake_analyze(
             observed_metadata.append(_read_json(job_dir / "job.json"))
         if error is not None:
             raise error
-        (job_dir / "grade.json").write_text(json.dumps(SAMPLE_GRADE), encoding="utf-8")
+        grade: dict[str, object] = {
+            **SAMPLE_GRADE,
+            "detected_exercise": exercise_name if exercise_name is not None else "squat",
+            "detection_confidence": 1.0 if exercise_name is not None else 0.82,
+        }
+        (job_dir / "grade.json").write_text(json.dumps(grade), encoding="utf-8")
         (job_dir / "overlay.mp4").write_bytes(b"overlay bytes")
 
     patched = functools.partial(real_run_job, analyze=fake_analyze)
@@ -177,8 +182,56 @@ def test_get_job_returns_queued_state_with_null_result(
         "stage": "queued",
         "error": None,
         "exercise": "pushup",
+        "detected_exercise": None,
+        "detection_confidence": None,
         "result": None,
     }
+
+
+def test_post_job_without_exercise_auto_detects(
+    client: TestClient,
+    api_settings: Settings,
+    valid_probe: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _install_fake_analyze(monkeypatch)
+    post_response = client.post(
+        "/api/jobs",
+        files={"file": ("workout.mp4", b"video bytes", "video/mp4")},
+    )
+    assert post_response.status_code == 202
+    job_id = post_response.json()["job_id"]
+    response = client.get(f"/api/jobs/{job_id}")
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["status"] == "done"
+    assert payload["exercise"] is None
+    assert payload["detected_exercise"] == "squat"
+    assert payload["detection_confidence"] == 0.82
+
+
+def test_detection_failure_is_recorded_as_failed_job(
+    client: TestClient,
+    api_settings: Settings,
+    valid_probe: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _install_fake_analyze(
+        monkeypatch,
+        error=detect.DetectionError("could not tell which exercise this is"),
+    )
+    post_response = client.post(
+        "/api/jobs",
+        files={"file": ("workout.mp4", b"video bytes", "video/mp4")},
+    )
+    assert post_response.status_code == 202
+    job_id = post_response.json()["job_id"]
+    response = client.get(f"/api/jobs/{job_id}")
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["status"] == "failed"
+    assert payload["error"] == "could not process video"
+    assert payload["result"] is None
 
 
 def test_get_job_returns_result_after_background_analysis(
@@ -207,6 +260,8 @@ def test_get_job_returns_result_after_background_analysis(
         "stage": "done",
         "error": None,
         "exercise": "pullup",
+        "detected_exercise": "pullup",
+        "detection_confidence": 1.0,
         "result": SAMPLE_GRADE,
     }
 

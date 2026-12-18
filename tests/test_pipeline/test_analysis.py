@@ -11,7 +11,17 @@ import numpy as np
 import pytest
 from numpy.typing import NDArray
 
-from pipeline import analysis, calibrate, exercises, grading, ingest, overlay, pose, smooth
+from pipeline import (
+    analysis,
+    calibrate,
+    detect,
+    exercises,
+    grading,
+    ingest,
+    overlay,
+    pose,
+    smooth,
+)
 from pipeline.exercises.base import Exercise, Penalty, RepMetrics, Rule
 from pipeline.grading import GradingError, RepFeedback, SetGrade
 from pipeline.pose import LANDMARK_COUNT, PoseTrack
@@ -168,6 +178,17 @@ def _install_stage_fakes(
             raise ValueError(f"unexpected exercise: {name}")
         return _FakeExercise()
 
+    def fake_detect_with_llm_fallback(
+        raw_track: PoseTrack,
+        *,
+        api_key: str | None,
+        base_url: str,
+        model: str,
+        client: object | None = None,
+        min_confidence: float = 0.6,
+    ) -> detect.Detection:
+        raise AssertionError("detect_with_llm_fallback must not be called for an override")
+
     def fake_render_overlay(
         video_path: Path,
         raw_track: PoseTrack,
@@ -189,6 +210,7 @@ def _install_stage_fakes(
     monkeypatch.setattr(calibrate, "estimate_px_per_cm", fake_estimate_px_per_cm)
     monkeypatch.setattr(exercises, "get_exercise", fake_get_exercise)
     monkeypatch.setattr(overlay, "render_overlay", fake_render_overlay)
+    monkeypatch.setattr(detect, "detect_with_llm_fallback", fake_detect_with_llm_fallback)
     return capture
 
 
@@ -233,8 +255,8 @@ def test_analyze_video_writes_artifacts_and_merges_grade(
     job_dir = tmp_path / JOB_DIR_NAME
     analysis.analyze_video(
         tmp_path / "squat.mp4",
-        "squat",
         job_dir,
+        exercise_name="squat",
         model_path=tmp_path / "model.task",
         api_key="test-key",
         base_url="https://llm.example.test/v1",
@@ -252,6 +274,8 @@ def test_analyze_video_writes_artifacts_and_merges_grade(
     )
     assert set(metrics_payload) == {
         "exercise",
+        "detected_exercise",
+        "detection_confidence",
         "px_per_cm",
         "scoring",
         "reps",
@@ -259,6 +283,8 @@ def test_analyze_video_writes_artifacts_and_merges_grade(
         "rep_scores",
     }
     assert metrics_payload["exercise"] == "squat"
+    assert metrics_payload["detected_exercise"] == "squat"
+    assert metrics_payload["detection_confidence"] == 1.0
     assert metrics_payload["px_per_cm"] == 2.0
     assert metrics_payload["scoring"] == _SAMPLE_SCORING
     assert metrics_payload["speed_drop_pct"] == pytest.approx(20.0)
@@ -308,6 +334,9 @@ def test_analyze_video_writes_artifacts_and_merges_grade(
         "issues",
         "coaching",
         "scoring",
+        "exercise",
+        "detected_exercise",
+        "detection_confidence",
         "reps",
     }
     assert grade_payload["score"] == 88
@@ -316,6 +345,9 @@ def test_analyze_video_writes_artifacts_and_merges_grade(
     assert grade_payload["issues"] == ["keep chest up"]
     assert grade_payload["coaching"] == ["brace harder each rep"]
     assert grade_payload["scoring"] == _SAMPLE_SCORING
+    assert grade_payload["exercise"] == "squat"
+    assert grade_payload["detected_exercise"] == "squat"
+    assert grade_payload["detection_confidence"] == 1.0
     assert grade_payload["reps"] == [
         {
             "index": 0,
@@ -408,8 +440,8 @@ def test_analyze_video_uses_fallback_grade_without_api_key(
     with caplog.at_level(logging.WARNING):
         analysis.analyze_video(
             tmp_path / "squat.mp4",
-            "squat",
             job_dir,
+            exercise_name="squat",
             model_path=tmp_path / "model.task",
             api_key=api_key,
             base_url="https://llm.example.test/v1",
@@ -426,6 +458,9 @@ def test_analyze_video_uses_fallback_grade_without_api_key(
         "issues",
         "coaching",
         "scoring",
+        "exercise",
+        "detected_exercise",
+        "detection_confidence",
         "reps",
     }
     assert grade_payload["score"] == 85
@@ -498,8 +533,8 @@ def test_analyze_video_falls_back_when_grading_raises(
     with caplog.at_level(logging.WARNING):
         analysis.analyze_video(
             tmp_path / "squat.mp4",
-            "squat",
             job_dir,
+            exercise_name="squat",
             model_path=tmp_path / "model.task",
             api_key="test-key",
             base_url="https://llm.example.test/v1",
@@ -524,8 +559,8 @@ def test_analyze_video_raises_when_no_reps_found(
     with pytest.raises(ValueError, match=r"no reps.*camera angle and exercise choice"):
         analysis.analyze_video(
             tmp_path / "squat.mp4",
-            "squat",
             job_dir,
+            exercise_name="squat",
             model_path=tmp_path / "model.task",
             api_key=None,
             base_url="https://llm.example.test/v1",
@@ -587,8 +622,8 @@ def test_analyze_video_speed_drop_is_null_without_speed_values(
 
     analysis.analyze_video(
         tmp_path / "squat.mp4",
-        "squat",
         job_dir,
+        exercise_name="squat",
         model_path=tmp_path / "model.task",
         api_key="test-key",
         base_url="https://llm.example.test/v1",
@@ -599,6 +634,192 @@ def test_analyze_video_speed_drop_is_null_without_speed_values(
         (job_dir / "metrics.json").read_text(encoding="utf-8")
     )
     assert metrics_payload["speed_drop_pct"] is None
+
+
+def test_analyze_video_auto_detects_exercise_when_not_given(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    capture = _install_stage_fakes(monkeypatch, _sample_reps())
+    detect_calls: list[dict[str, object]] = []
+
+    def fake_detect_with_llm_fallback(
+        track: PoseTrack,
+        *,
+        api_key: str | None,
+        base_url: str,
+        model: str,
+        client: object | None = None,
+        min_confidence: float = 0.6,
+    ) -> detect.Detection:
+        detect_calls.append(
+            {
+                "track": track,
+                "api_key": api_key,
+                "base_url": base_url,
+                "model": model,
+            }
+        )
+        return detect.Detection(
+            name="squat",
+            confidence=0.82,
+            features={"torso_angle_deg": 70.0},
+        )
+
+    monkeypatch.setattr(detect, "detect_with_llm_fallback", fake_detect_with_llm_fallback)
+
+    def fake_grade_set(
+        metrics: dict[str, object],
+        *,
+        api_key: str,
+        base_url: str,
+        model: str,
+    ) -> SetGrade:
+        return SetGrade(score=90, summary="ok", strengths=[], issues=[], reps=[])
+
+    monkeypatch.setattr(grading, "grade_set", fake_grade_set)
+    progress: list[tuple[float, str]] = []
+
+    def record_progress(fraction: float, stage: str) -> None:
+        progress.append((fraction, stage))
+
+    job_dir = tmp_path / JOB_DIR_NAME
+    analysis.analyze_video(
+        tmp_path / "clip.mp4",
+        job_dir,
+        model_path=tmp_path / "model.task",
+        api_key="test-key",
+        base_url="https://llm.example.test/v1",
+        model="test-model",
+        on_progress=record_progress,
+    )
+
+    assert len(detect_calls) == 1
+    assert detect_calls[0]["track"] is capture.track
+    assert detect_calls[0]["api_key"] == "test-key"
+    assert detect_calls[0]["base_url"] == "https://llm.example.test/v1"
+    assert detect_calls[0]["model"] == "test-model"
+    metrics_payload: dict[str, object] = json.loads(
+        (job_dir / "metrics.json").read_text(encoding="utf-8")
+    )
+    assert metrics_payload["exercise"] == "squat"
+    assert metrics_payload["detected_exercise"] == "squat"
+    assert metrics_payload["detection_confidence"] == pytest.approx(0.82)
+    grade_payload: dict[str, object] = json.loads(
+        (job_dir / "grade.json").read_text(encoding="utf-8")
+    )
+    assert grade_payload["exercise"] == "squat"
+    assert grade_payload["detected_exercise"] == "squat"
+    assert grade_payload["detection_confidence"] == pytest.approx(0.82)
+    fractions = [fraction for fraction, _stage in progress]
+    assert fractions == sorted(fractions)
+    assert [stage for _fraction, stage in progress] == [
+        "probe+decode",
+        "pose",
+        "smooth",
+        "detect",
+        "calibrate",
+        "exercise.analyze",
+        "grade",
+        "overlay",
+        "done",
+    ]
+
+
+def test_analyze_video_override_skips_detection(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _install_stage_fakes(monkeypatch, _sample_reps())
+    detect_calls: list[PoseTrack] = []
+
+    def fake_detect_with_llm_fallback(
+        track: PoseTrack,
+        *,
+        api_key: str | None,
+        base_url: str,
+        model: str,
+        client: object | None = None,
+        min_confidence: float = 0.6,
+    ) -> detect.Detection:
+        detect_calls.append(track)
+        return detect.Detection(name="pullup", confidence=0.4)
+
+    monkeypatch.setattr(detect, "detect_with_llm_fallback", fake_detect_with_llm_fallback)
+    job_dir = tmp_path / JOB_DIR_NAME
+    analysis.analyze_video(
+        tmp_path / "clip.mp4",
+        job_dir,
+        exercise_name="squat",
+        model_path=tmp_path / "model.task",
+        api_key=None,
+        base_url="https://llm.example.test/v1",
+        model="test-model",
+    )
+
+    assert detect_calls == []
+    metrics_payload: dict[str, object] = json.loads(
+        (job_dir / "metrics.json").read_text(encoding="utf-8")
+    )
+    assert metrics_payload["exercise"] == "squat"
+    assert metrics_payload["detected_exercise"] == "squat"
+    assert metrics_payload["detection_confidence"] == 1.0
+
+
+def test_analyze_video_propagates_detection_error(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _install_stage_fakes(monkeypatch, _sample_reps())
+
+    def failing_detect(
+        track: PoseTrack,
+        *,
+        api_key: str | None,
+        base_url: str,
+        model: str,
+        client: object | None = None,
+        min_confidence: float = 0.6,
+    ) -> detect.Detection:
+        raise detect.DetectionError("could not tell which exercise this is")
+
+    monkeypatch.setattr(detect, "detect_with_llm_fallback", failing_detect)
+    job_dir = tmp_path / JOB_DIR_NAME
+
+    with pytest.raises(ValueError, match="could not tell which exercise this is"):
+        analysis.analyze_video(
+            tmp_path / "clip.mp4",
+            job_dir,
+            model_path=tmp_path / "model.task",
+            api_key="test-key",
+            base_url="https://llm.example.test/v1",
+            model="test-model",
+        )
+
+    assert not (job_dir / "metrics.json").exists()
+    assert not (job_dir / "grade.json").exists()
+
+
+def test_analyze_video_rejects_unknown_override(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _install_stage_fakes(monkeypatch, _sample_reps())
+    job_dir = tmp_path / JOB_DIR_NAME
+
+    with pytest.raises(ValueError, match="unexpected exercise: deadlift"):
+        analysis.analyze_video(
+            tmp_path / "clip.mp4",
+            job_dir,
+            exercise_name="deadlift",
+            model_path=tmp_path / "model.task",
+            api_key="test-key",
+            base_url="https://llm.example.test/v1",
+            model="test-model",
+        )
+
+    assert not (job_dir / "metrics.json").exists()
+    assert not (job_dir / "grade.json").exists()
 
 
 def test_exercise_registry_lists_and_returns_implementations() -> None:

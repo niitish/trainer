@@ -6,7 +6,7 @@ import math
 from collections.abc import Callable
 from pathlib import Path
 
-from pipeline import calibrate, exercises, grading, ingest, overlay, pose, smooth
+from pipeline import calibrate, detect, exercises, grading, ingest, overlay, pose, smooth
 from pipeline.exercises.base import Penalty, RepMetrics, Rule
 from pipeline.grading import SetGrade
 
@@ -88,6 +88,7 @@ def _scoring_payload(rules: tuple[Rule, ...]) -> dict[str, object]:
 
 def _build_metrics(
     exercise_name: str,
+    detection_confidence: float,
     px_per_cm: float,
     rep_metrics: list[RepMetrics],
     rules: tuple[Rule, ...],
@@ -113,6 +114,8 @@ def _build_metrics(
         rep_scores.append(int(rep_metric.score))
     return {
         "exercise": exercise_name,
+        "detected_exercise": exercise_name,
+        "detection_confidence": detection_confidence,
         "px_per_cm": float(px_per_cm),
         "scoring": _scoring_payload(rules),
         "reps": reps_payload,
@@ -147,6 +150,9 @@ def _build_grade_payload(
     set_grade: SetGrade,
     rep_metrics: list[RepMetrics],
     rules: tuple[Rule, ...],
+    *,
+    exercise_name: str,
+    detection_confidence: float,
 ) -> dict[str, object]:
     feedback_by_index = {feedback.rep_index: feedback for feedback in set_grade.reps}
     reps_payload: list[dict[str, object]] = []
@@ -185,6 +191,9 @@ def _build_grade_payload(
         "issues": list(set_grade.issues),
         "coaching": list(set_grade.coaching),
         "scoring": _scoring_payload(rules),
+        "exercise": exercise_name,
+        "detected_exercise": exercise_name,
+        "detection_confidence": detection_confidence,
         "reps": reps_payload,
     }
 
@@ -201,11 +210,15 @@ def _rep_spans(rep_metrics: list[RepMetrics]) -> list[overlay.RepSpan]:
     ]
 
 
+def _clamp_confidence(confidence: float) -> float:
+    return max(0.0, min(1.0, float(confidence)))
+
+
 def analyze_video(
     video_path: Path,
-    exercise_name: str,
     job_dir: Path,
     *,
+    exercise_name: str | None = None,
     model_path: Path,
     api_key: str | None,
     base_url: str,
@@ -233,24 +246,51 @@ def analyze_video(
     job_dir.mkdir(parents=True, exist_ok=True)
     _write_json(job_dir / "landmarks.json", pose.track_to_dict(track))
 
-    _report_progress(on_progress, 0.55, "calibrate")
+    if exercise_name is None:
+        _report_progress(on_progress, 0.55, "detect")
+        detection = detect.detect_with_llm_fallback(
+            track,
+            api_key=api_key,
+            base_url=base_url,
+            model=model,
+        )
+        resolved_exercise_name = detection.name
+        detection_confidence = _clamp_confidence(detection.confidence)
+    else:
+        resolved_exercise_name = exercise_name
+        detection_confidence = 1.0
+
+    exercise = exercises.get_exercise(resolved_exercise_name)
+
+    _report_progress(on_progress, 0.6, "calibrate")
     px_per_cm = calibrate.estimate_px_per_cm(track)
 
-    _report_progress(on_progress, 0.65, "exercise.analyze")
-    exercise = exercises.get_exercise(exercise_name)
+    _report_progress(on_progress, 0.68, "exercise.analyze")
     rep_metrics = exercise.analyze(track, px_per_cm)
     if not rep_metrics:
         raise ValueError(
-            f"no reps found in {video_path} for exercise {exercise_name!r}; "
+            f"no reps found in {video_path} for exercise {resolved_exercise_name!r}; "
             "check the camera angle and exercise choice"
         )
 
-    metrics = _build_metrics(exercise_name, px_per_cm, rep_metrics, exercise.rules)
+    metrics = _build_metrics(
+        resolved_exercise_name,
+        detection_confidence,
+        px_per_cm,
+        rep_metrics,
+        exercise.rules,
+    )
     _write_json(job_dir / "metrics.json", metrics)
 
     _report_progress(on_progress, 0.78, "grade")
     set_grade = _grade_metrics(metrics, api_key=api_key, base_url=base_url, model=model)
-    grade_payload = _build_grade_payload(set_grade, rep_metrics, exercise.rules)
+    grade_payload = _build_grade_payload(
+        set_grade,
+        rep_metrics,
+        exercise.rules,
+        exercise_name=resolved_exercise_name,
+        detection_confidence=detection_confidence,
+    )
     _write_json(job_dir / "grade.json", grade_payload)
 
     _report_progress(on_progress, 0.88, "overlay")

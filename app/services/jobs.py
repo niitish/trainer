@@ -1,5 +1,6 @@
 """job storage, validation and background analysis orchestration."""
 
+import contextlib
 import json
 import logging
 import re
@@ -22,6 +23,7 @@ JobStatus = Literal["queued", "processing", "done", "failed"]
 EXERCISES: frozenset[str] = frozenset({"squat", "pushup", "pullup"})
 INPUT_FILENAME = "input.mp4"
 METADATA_FILENAME = "job.json"
+METRICS_FILENAME = "metrics.json"
 GRADE_FILENAME = "grade.json"
 OVERLAY_FILENAME = "overlay.mp4"
 
@@ -48,9 +50,9 @@ class AnalyzeVideo(Protocol):
     def __call__(
         self,
         video_path: Path,
-        exercise_name: str,
         job_dir: Path,
         *,
+        exercise_name: str | None = None,
         model_path: Path,
         api_key: str | None,
         base_url: str,
@@ -67,7 +69,9 @@ class JobRecord:
     progress: float
     stage: str
     error: str | None
-    exercise: ExerciseName
+    exercise: ExerciseName | None
+    detected_exercise: str | None
+    detection_confidence: float | None
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -76,6 +80,8 @@ class JobRecord:
             "stage": self.stage,
             "error": self.error,
             "exercise": self.exercise,
+            "detected_exercise": self.detected_exercise,
+            "detection_confidence": self.detection_confidence,
         }
 
 
@@ -88,15 +94,17 @@ class JobSnapshot:
     progress: float
     stage: str
     error: str | None
-    exercise: ExerciseName
+    exercise: ExerciseName | None
+    detected_exercise: str | None
+    detection_confidence: float | None
     result: dict[str, object] | None
 
 
 def _run_analysis(
     video_path: Path,
-    exercise_name: str,
     job_dir: Path,
     *,
+    exercise_name: str | None = None,
     model_path: Path,
     api_key: str | None,
     base_url: str,
@@ -107,8 +115,8 @@ def _run_analysis(
 
     analyze_video(
         video_path,
-        exercise_name,
         job_dir,
+        exercise_name=exercise_name,
         model_path=model_path,
         api_key=api_key,
         base_url=base_url,
@@ -117,7 +125,9 @@ def _run_analysis(
     )
 
 
-def _validate_exercise(exercise: str) -> ExerciseName:
+def _validate_exercise(exercise: str | None) -> ExerciseName | None:
+    if exercise is None:
+        return None
     if exercise not in EXERCISES:
         raise UnknownExerciseError("exercise must be one of: squat, pushup, pullup")
     return cast(ExerciseName, exercise)
@@ -169,14 +179,30 @@ def _parse_record(payload: dict[str, object]) -> JobRecord:
     if error_value is not None and not isinstance(error_value, str):
         raise ValueError("invalid error")
     exercise_value = payload.get("exercise")
-    if not isinstance(exercise_value, str) or exercise_value not in EXERCISES:
+    if exercise_value is None:
+        exercise: ExerciseName | None = None
+    elif isinstance(exercise_value, str) and exercise_value in EXERCISES:
+        exercise = cast(ExerciseName, exercise_value)
+    else:
         raise ValueError("invalid exercise")
+    detected_value = payload.get("detected_exercise")
+    if detected_value is not None and not isinstance(detected_value, str):
+        raise ValueError("invalid detected exercise")
+    confidence_value = payload.get("detection_confidence")
+    if confidence_value is None:
+        detection_confidence: float | None = None
+    elif isinstance(confidence_value, bool) or not isinstance(confidence_value, (int, float)):
+        raise ValueError("invalid detection confidence")
+    else:
+        detection_confidence = float(confidence_value)
     return JobRecord(
         status=cast(JobStatus, status_value),
         progress=float(progress_value),
         stage=stage_value,
         error=error_value,
-        exercise=cast(ExerciseName, exercise_value),
+        exercise=exercise,
+        detected_exercise=detected_value,
+        detection_confidence=detection_confidence,
     )
 
 
@@ -207,7 +233,7 @@ def _validated_job_dir(job_id: str, settings: Settings) -> Path:
     return job_dir
 
 
-def create_job(file_data: bytes, exercise: str, settings: Settings) -> str:
+def create_job(file_data: bytes, exercise: str | None, settings: Settings) -> str:
     """store an uploaded video, validate it and create queued metadata."""
     exercise_name = _validate_exercise(exercise)
     job_id = uuid4().hex
@@ -220,6 +246,8 @@ def create_job(file_data: bytes, exercise: str, settings: Settings) -> str:
         stage="queued",
         error=None,
         exercise=exercise_name,
+        detected_exercise=None,
+        detection_confidence=None,
     )
     try:
         input_path.write_bytes(file_data)
@@ -238,6 +266,29 @@ def _failure_message(error: Exception) -> str:
     if isinstance(error, ValueError):
         return "could not process video"
     return "analysis failed"
+
+
+def _extract_detection_fields(
+    job_dir: Path,
+    grade_payload: dict[str, object],
+) -> tuple[str | None, float | None]:
+    """read detected exercise name and confidence from grade or metrics json."""
+    payloads: list[dict[str, object]] = [grade_payload]
+    if "detected_exercise" not in grade_payload or "detection_confidence" not in grade_payload:
+        with contextlib.suppress(OSError, ValueError):
+            payloads.append(_read_json_object(job_dir / METRICS_FILENAME))
+    detected_exercise: str | None = None
+    detection_confidence: float | None = None
+    for payload in payloads:
+        if detected_exercise is None:
+            raw_name = payload.get("detected_exercise")
+            if isinstance(raw_name, str):
+                detected_exercise = raw_name
+        if detection_confidence is None:
+            raw_confidence = payload.get("detection_confidence")
+            if isinstance(raw_confidence, (int, float)) and not isinstance(raw_confidence, bool):
+                detection_confidence = float(raw_confidence)
+    return detected_exercise, detection_confidence
 
 
 def run_job(
@@ -268,8 +319,8 @@ def run_job(
 
         analyze(
             job_dir / INPUT_FILENAME,
-            record.exercise,
             job_dir,
+            exercise_name=record.exercise,
             model_path=settings.pose_model_path,
             api_key=_api_key(settings),
             base_url=settings.opencode_base_url,
@@ -278,12 +329,20 @@ def run_job(
         )
         grade_path = job_dir / GRADE_FILENAME
         try:
-            _read_json_object(grade_path)
+            grade_payload = _read_json_object(grade_path)
         except (OSError, ValueError) as exc:
             raise RuntimeError("grade result was not written") from exc
+        detected_exercise, detection_confidence = _extract_detection_fields(job_dir, grade_payload)
         _update_metadata(
             job_dir,
-            {"status": "done", "progress": 1.0, "stage": "done", "error": None},
+            {
+                "status": "done",
+                "progress": 1.0,
+                "stage": "done",
+                "error": None,
+                "detected_exercise": detected_exercise,
+                "detection_confidence": detection_confidence,
+            },
         )
     except Exception as exc:
         logger.exception("job %s failed", job_id)
@@ -314,6 +373,8 @@ def get_job(job_id: str, settings: Settings) -> JobSnapshot:
         stage=record.stage,
         error=record.error,
         exercise=record.exercise,
+        detected_exercise=record.detected_exercise,
+        detection_confidence=record.detection_confidence,
         result=result,
     )
 
