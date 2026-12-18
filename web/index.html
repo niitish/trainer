@@ -3,12 +3,248 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="theme-color" content="#0a0e13" />
+    <meta
+      name="description"
+      content="Upload a squat, push-up, or pull-up video and get per-rep form grades with a skeleton overlay."
+    />
     <title>AI Personal Trainer</title>
+    <link rel="stylesheet" href="styles.css" />
   </head>
   <body>
-    <main>
-      <h1>AI Personal Trainer</h1>
-      <p>Web UI coming soon. The API is available under <code>/api</code>.</p>
+    <header class="site-header">
+      <div class="brand">
+        <span class="brand-mark" aria-hidden="true">
+          <svg
+            viewBox="0 0 24 24"
+            width="20"
+            height="20"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="2.2"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+          >
+            <path d="M6.5 6.5v11M17.5 6.5v11M3.5 9v6M20.5 9v6M6.5 12h11" />
+          </svg>
+        </span>
+        <div class="brand-copy">
+          <p class="brand-name">AI Personal Trainer</p>
+          <p class="brand-tagline">Rep-by-rep form coaching</p>
+        </div>
+      </div>
+    </header>
+
+    <main class="shell">
+      <noscript>
+        <p class="panel noscript">This page needs JavaScript enabled to grade your workout video.</p>
+      </noscript>
+
+      <section id="state-idle" class="panel idle-panel" aria-labelledby="idle-heading">
+        <div class="idle-grid">
+          <div class="intro-copy">
+            <p class="eyebrow">Video form check</p>
+            <h1 id="idle-heading" class="state-title hero-title" tabindex="-1">
+              Grade every rep.
+            </h1>
+            <p class="lede">
+              Upload a squat, push-up, or pull-up clip. Get an overall score, coach notes, and a
+              skeleton overlay synced to each rep.
+            </p>
+            <ul class="feature-list">
+              <li>Scores for every rep with timestamps</li>
+              <li>Overlay video you can scrub and replay</li>
+              <li>Specific cues to sharpen your next set</li>
+            </ul>
+          </div>
+
+          <form id="upload-form" class="upload-card" novalidate>
+            <div class="field">
+              <label class="field-label" for="file-input">Workout video</label>
+              <input
+                id="file-input"
+                class="file-input"
+                type="file"
+                name="file"
+                accept="video/*"
+                required
+              />
+              <p class="field-hint">
+                MP4, MOV, or WebM. You can also drop a file onto the field. A side-on view reads
+                best.
+              </p>
+            </div>
+
+            <div class="field">
+              <label class="field-label" for="exercise-select">Exercise</label>
+              <div class="select-wrap">
+                <select id="exercise-select" class="select" name="exercise">
+                  <option value="squat">Squat</option>
+                  <option value="pushup">Push-up</option>
+                  <option value="pullup">Pull-up</option>
+                </select>
+              </div>
+            </div>
+
+            <p id="form-error" class="form-error" role="alert" hidden></p>
+
+            <button id="submit-btn" class="btn btn-primary btn-block" type="submit">
+              Grade my form
+            </button>
+          </form>
+        </div>
+      </section>
+
+      <section
+        id="state-uploading"
+        class="panel state-centered"
+        hidden
+        aria-labelledby="uploading-heading"
+      >
+        <div class="spinner" aria-hidden="true"></div>
+        <p class="eyebrow">Uploading</p>
+        <h1 id="uploading-heading" class="state-title" tabindex="-1">Sending your clip</h1>
+        <p id="uploading-detail" class="muted state-copy">Sending your video to the coach…</p>
+        <div class="progress-wrap">
+          <div class="progress-track indeterminate" aria-hidden="true">
+            <div class="progress-fill"></div>
+          </div>
+        </div>
+      </section>
+
+      <section
+        id="state-processing"
+        class="panel state-centered"
+        hidden
+        aria-labelledby="processing-heading"
+      >
+        <div class="spinner" aria-hidden="true"></div>
+        <p class="eyebrow">Analyzing</p>
+        <h1 id="processing-heading" class="state-title" tabindex="-1">Reading your reps</h1>
+        <p class="muted state-copy">
+          Tracking your joints frame by frame. Longer clips can take a minute.
+        </p>
+        <div class="progress-wrap">
+          <div class="progress-meta">
+            <span id="processing-stage" class="stage-text" aria-live="polite"
+              >Starting analysis…</span
+            >
+            <span id="processing-percent" class="percent-text">0%</span>
+          </div>
+          <div
+            id="progress-bar"
+            class="progress-track"
+            role="progressbar"
+            aria-label="Analysis progress"
+            aria-valuemin="0"
+            aria-valuemax="100"
+            aria-valuenow="0"
+          >
+            <div id="progress-fill" class="progress-fill"></div>
+          </div>
+          <p id="processing-job" class="job-id"></p>
+        </div>
+      </section>
+
+      <section
+        id="state-done"
+        class="panel results-panel"
+        hidden
+        aria-labelledby="done-heading"
+      >
+        <div class="result-head">
+          <div>
+            <p class="eyebrow">Results</p>
+            <h1 id="done-heading" class="state-title" tabindex="-1">Set report</h1>
+          </div>
+          <button id="new-video-btn" class="btn btn-ghost" type="button">
+            Grade another video
+          </button>
+        </div>
+
+        <div class="results-top">
+          <div class="video-wrap">
+            <video
+              id="overlay-video"
+              class="overlay-video"
+              controls
+              playsinline
+              preload="metadata"
+            ></video>
+            <p id="video-error" class="video-error" role="alert" hidden></p>
+          </div>
+
+          <aside id="score-card" class="score-card" aria-label="Overall score">
+            <p class="eyebrow">Overall score</p>
+            <div id="score-ring" class="score-ring" aria-hidden="true">
+              <div class="score-ring-inner">
+                <span id="score-number" class="score-number">0</span>
+                <span class="score-max">/100</span>
+              </div>
+            </div>
+            <p id="rank-title" class="rank-title"></p>
+            <p id="result-meta" class="result-meta"></p>
+            <p class="score-hint">Pick a rep below to jump straight to it.</p>
+          </aside>
+        </div>
+
+        <div class="feedback-grid">
+          <article class="info-card summary-card">
+            <h2 class="info-title">Coach summary</h2>
+            <p id="result-summary" class="summary-text"></p>
+          </article>
+          <article class="info-card">
+            <h2 class="info-title">Strengths</h2>
+            <ul id="result-strengths" class="bullet-list strengths-list"></ul>
+          </article>
+          <article class="info-card">
+            <h2 class="info-title">To work on</h2>
+            <ul id="result-issues" class="bullet-list issues-list"></ul>
+          </article>
+        </div>
+
+        <section class="reps-section" aria-labelledby="reps-heading">
+          <div class="section-head">
+            <h2 id="reps-heading" class="section-title">Reps</h2>
+            <p class="section-hint">Select a rep to play it in the overlay video.</p>
+          </div>
+          <ol id="rep-list" class="rep-list"></ol>
+          <p id="no-reps" class="empty-note" hidden>No reps were detected in this clip.</p>
+        </section>
+      </section>
+
+      <section
+        id="state-failed"
+        class="panel state-centered"
+        hidden
+        aria-labelledby="failed-heading"
+      >
+        <div class="status-icon" aria-hidden="true">
+          <svg
+            viewBox="0 0 24 24"
+            width="26"
+            height="26"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="2"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+          >
+            <path d="M12 3 2.5 20h19L12 3Z" />
+            <path d="M12 9.5v4.5" />
+            <path d="M12 17.2v.1" />
+          </svg>
+        </div>
+        <p class="eyebrow eyebrow-error">Failed</p>
+        <h1 id="failed-heading" class="state-title" tabindex="-1">Something went wrong</h1>
+        <p id="failed-message" class="failed-message" role="alert"></p>
+        <button id="retry-btn" class="btn btn-primary" type="button">Back to upload</button>
+      </section>
     </main>
+
+    <canvas id="confetti" class="confetti" aria-hidden="true"></canvas>
+    <div id="announcer" class="sr-only" role="status" aria-live="polite"></div>
+
+    <script type="module" src="app.js"></script>
   </body>
 </html>
