@@ -208,6 +208,25 @@ def _extract_rep_timestamps(raw_timestamps: object) -> list[float]:
     return [float(item) for item in raw_timestamps if _is_number(item)]
 
 
+def _extract_rep_issues(raw_reps: object) -> list[list[str]]:
+    """read per-rep rule issues from the metrics reps list."""
+    if not isinstance(raw_reps, list):
+        return []
+    issues_by_rep: list[list[str]] = []
+    for item in raw_reps:
+        issues: list[str] = []
+        if isinstance(item, dict):
+            raw_issues = item.get("issues")
+            if isinstance(raw_issues, list):
+                issues = [
+                    issue.strip()
+                    for issue in raw_issues
+                    if isinstance(issue, str) and issue.strip()
+                ]
+        issues_by_rep.append(issues)
+    return issues_by_rep
+
+
 def fallback_grade(metrics: dict[str, object]) -> SetGrade:
     """build a deterministic grade from metrics without calling an llm."""
     scores = [
@@ -223,15 +242,20 @@ def fallback_grade(metrics: dict[str, object]) -> SetGrade:
             reps=[],
         )
     timestamps = _extract_rep_timestamps(metrics.get("rep_timestamps_s"))
-    reps = [
-        RepFeedback(
-            rep_index=index,
-            score=score,
-            issues=[] if score >= 60 else ["rep score below 60"],
-            timestamp_s=timestamps[index] if index < len(timestamps) else 0.0,
+    issues_by_rep = _extract_rep_issues(metrics.get("reps"))
+    reps: list[RepFeedback] = []
+    for index, score in enumerate(scores):
+        rep_issues = list(issues_by_rep[index]) if index < len(issues_by_rep) else []
+        if score < 60 and not rep_issues:
+            rep_issues.append("rep score below 60")
+        reps.append(
+            RepFeedback(
+                rep_index=index,
+                score=score,
+                issues=rep_issues,
+                timestamp_s=timestamps[index] if index < len(timestamps) else 0.0,
+            )
         )
-        for index, score in enumerate(scores)
-    ]
     average = round(sum(scores) / len(scores))
     strengths: list[str] = []
     issues: list[str] = []
@@ -244,9 +268,16 @@ def fallback_grade(metrics: dict[str, object]) -> SetGrade:
     weak_indices = [str(rep.rep_index) for rep in reps if rep.score < 60]
     if weak_indices:
         issues.append(f"weak reps: {', '.join(weak_indices)}")
+    for rep in reps:
+        for rep_issue in rep.issues:
+            if rep_issue not in issues:
+                issues.append(rep_issue)
+    summary = f"fallback grade: {len(reps)} reps averaged {average}"
+    if issues:
+        summary = f"{summary}; issues: {'; '.join(issues)}"
     return SetGrade(
         score=average,
-        summary=f"fallback grade: {len(reps)} reps averaged {average}",
+        summary=summary,
         strengths=strengths,
         issues=issues,
         reps=reps,

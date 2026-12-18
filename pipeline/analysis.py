@@ -120,7 +120,10 @@ def _build_grade_payload(set_grade: SetGrade, rep_metrics: list[RepMetrics]) -> 
         feedback = feedback_by_index.get(rep.index)
         if feedback is not None:
             score = int(feedback.score)
-            issues = list(feedback.issues)
+            issues = list(rep_metric.issues)
+            for issue in feedback.issues:
+                if issue not in issues:
+                    issues.append(issue)
             timestamp_s = float(feedback.timestamp_s)
         else:
             score = int(rep_metric.score)
@@ -196,7 +199,10 @@ def analyze_video(
     exercise = exercises.get_exercise(exercise_name)
     rep_metrics = exercise.analyze(track, px_per_cm)
     if not rep_metrics:
-        raise ValueError(f"no reps found in {video_path} for exercise {exercise_name!r}")
+        raise ValueError(
+            f"no reps found in {video_path} for exercise {exercise_name!r}; "
+            "check the camera angle and exercise choice"
+        )
 
     metrics = _build_metrics(exercise_name, px_per_cm, rep_metrics)
     _write_json(job_dir / "metrics.json", metrics)
@@ -212,7 +218,7 @@ def analyze_video(
         track,
         _rep_spans(rep_metrics),
         job_dir / "overlay.mp4",
-        chart_signal=None,
+        chart_signal=exercise.signal(track),
     )
 
     _report_progress(on_progress, 1.0, "done")

@@ -149,6 +149,24 @@ def test_full_form_scores_higher_than_half_sagging_reps() -> None:
     assert min(rep.score for rep in full_metrics) > max(rep.score for rep in half_metrics)
 
 
+def test_pushup_signal_returns_elbow_angle_series() -> None:
+    track = _make_pose_track(85.0, 0.0)
+
+    signal = Pushup().signal(track)
+
+    assert signal.shape == track.timestamps_s.shape
+    assert np.all(np.isfinite(signal))
+    assert float(np.min(signal)) == pytest.approx(85.0, abs=1.0)
+
+
+def test_pushup_analyze_rejects_missing_arm_landmarks() -> None:
+    track = _make_pose_track(85.0, 0.0)
+    track.visibility[:, :] = 0.0
+
+    with pytest.raises(ValueError, match="shoulders, elbows and wrists visible"):
+        Pushup().analyze(track, px_per_cm=2.0)
+
+
 def test_analyze_picks_the_more_visible_side() -> None:
     track = _make_pose_track(85.0, 0.0)
     points = track.points.copy()

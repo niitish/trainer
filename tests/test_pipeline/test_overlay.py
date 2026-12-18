@@ -7,6 +7,7 @@ import cv2
 import numpy as np
 import pytest
 
+from pipeline import overlay
 from pipeline.overlay import (
     COLOR_AMBER_BGR,
     COLOR_GREEN_BGR,
@@ -122,6 +123,21 @@ def test_render_overlay_rejects_missing_video(tmp_path: Path) -> None:
     track = _fake_track()
     with pytest.raises(FileNotFoundError, match="video file not found"):
         render_overlay(tmp_path / "missing.mp4", track, [], tmp_path / "out.mp4")
+
+
+def test_draw_stamp_uses_one_based_rep_number(monkeypatch: pytest.MonkeyPatch) -> None:
+    labels: list[str] = []
+
+    def fake_put_text(*args: object) -> None:
+        labels.append(str(args[1]))
+
+    monkeypatch.setattr("pipeline.overlay.cv2.putText", fake_put_text)
+    frame = np.zeros((48, 64, 3), dtype=np.uint8)
+
+    overlay._draw_stamp(frame, RepSpan(index=0, start_s=0.0, end_s=1.0, score=100), (0, 255, 0))
+
+    assert labels
+    assert labels[0] == "REP 1  100"
 
 
 def test_score_color_thresholds() -> None:

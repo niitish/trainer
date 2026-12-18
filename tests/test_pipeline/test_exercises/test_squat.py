@@ -158,3 +158,21 @@ def test_squat_analyze_returns_no_reps_for_static_track() -> None:
     metrics = Squat().analyze(track, px_per_cm=PX_PER_CM)
 
     assert metrics == []
+
+
+def test_squat_signal_returns_finite_knee_angles() -> None:
+    track = _squat_track(_GOOD_BOTTOM)
+
+    signal = Squat().signal(track)
+
+    assert signal.shape == track.timestamps_s.shape
+    assert np.all(np.isfinite(signal))
+
+
+def test_squat_analyze_rejects_missing_leg_landmarks() -> None:
+    track = _squat_track(_GOOD_BOTTOM)
+    track.visibility[:, [23, 24, 25, 26, 27, 28]] = 0.0
+    track.points[:, [23, 24, 25, 26, 27, 28]] = np.nan
+
+    with pytest.raises(ValueError, match="side view with hips, knees and ankles visible"):
+        Squat().analyze(track, px_per_cm=PX_PER_CM)

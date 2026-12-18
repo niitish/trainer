@@ -133,7 +133,7 @@ def _draw_stamp(frame: NDArray[np.uint8], span: RepSpan, color: Color) -> None:
     font_scale = max(0.35, min(1.2, height_px / 480.0, width_px / 640.0))
     thickness = max(1, round(font_scale * 2))
     origin = (8, 8 + round(22 * font_scale) + thickness)
-    label = f"REP {span.index}  {span.score}"
+    label = f"REP {span.index + 1}  {span.score}"
     cv2.putText(
         frame,
         label,

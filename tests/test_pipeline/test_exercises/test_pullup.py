@@ -160,3 +160,20 @@ def test_analyze_rejects_non_positive_px_per_cm() -> None:
 
     with pytest.raises(ValueError, match="px_per_cm"):
         Pullup().analyze(track, px_per_cm=0.0)
+
+
+def test_pullup_signal_returns_elbow_angle_series() -> None:
+    track = _make_track(rep_count=1)
+
+    signal = Pullup().signal(track)
+
+    assert signal.shape == track.timestamps_s.shape
+    assert np.all(np.isfinite(signal))
+
+
+def test_pullup_analyze_rejects_missing_arm_landmarks() -> None:
+    track = _make_track(rep_count=1)
+    track.visibility[:, :] = 0.0
+
+    with pytest.raises(ValueError, match="shoulders, elbows and wrists visible"):
+        Pullup().analyze(track, px_per_cm=PX_PER_CM)

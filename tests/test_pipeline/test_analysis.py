@@ -131,6 +131,9 @@ def _install_stage_fakes(
         def analyze(self, raw_track: PoseTrack, px_per_cm: float) -> list[RepMetrics]:
             return rep_metrics
 
+        def signal(self, raw_track: PoseTrack) -> NDArray[np.float64]:
+            return np.linspace(170.0, 90.0, raw_track.timestamps_s.shape[0], dtype=np.float64)
+
     def fake_get_exercise(name: str) -> Exercise:
         if name != "squat":
             raise ValueError(f"unexpected exercise: {name}")
@@ -285,7 +288,8 @@ def test_analyze_video_writes_artifacts_and_merges_grade(
         overlay.RepSpan(index=0, start_s=0.0, end_s=1.0, score=100),
         overlay.RepSpan(index=1, start_s=1.0, end_s=2.0, score=70),
     ]
-    assert capture.chart_signal is None
+    assert capture.chart_signal is not None
+    assert capture.chart_signal == pytest.approx([170.0, 150.0, 130.0, 110.0, 90.0])
     assert capture.chart_signal_set
     fractions = [fraction for fraction, _stage in progress]
     assert fractions == sorted(fractions)
@@ -340,7 +344,10 @@ def test_analyze_video_uses_fallback_grade_without_api_key(
     )
     assert set(grade_payload) == {"score", "summary", "strengths", "issues", "reps"}
     assert grade_payload["score"] == 85
-    assert grade_payload["summary"] == "fallback grade: 2 reps averaged 85"
+    assert grade_payload["summary"] == (
+        "fallback grade: 2 reps averaged 85; issues: rep 2: keep torso more upright"
+    )
+    assert grade_payload["issues"] == ["rep 2: keep torso more upright"]
     assert grade_payload["reps"] == [
         {
             "index": 0,
@@ -353,7 +360,7 @@ def test_analyze_video_uses_fallback_grade_without_api_key(
         {
             "index": 1,
             "score": 70,
-            "issues": [],
+            "issues": ["rep 2: keep torso more upright"],
             "timestamp_s": 0.0,
             "start_s": 1.0,
             "end_s": 2.0,
@@ -407,7 +414,7 @@ def test_analyze_video_raises_when_no_reps_found(
     _install_stage_fakes(monkeypatch, [])
     job_dir = tmp_path / JOB_DIR_NAME
 
-    with pytest.raises(ValueError, match="no reps"):
+    with pytest.raises(ValueError, match=r"no reps.*camera angle and exercise choice"):
         analysis.analyze_video(
             tmp_path / "squat.mp4",
             "squat",

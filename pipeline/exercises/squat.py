@@ -7,7 +7,7 @@ import numpy as np
 from numpy.typing import NDArray
 
 from pipeline import reps
-from pipeline.exercises.base import RepMetrics
+from pipeline.exercises.base import RepMetrics, landmarks_are_visible, visible_coverage
 from pipeline.pose import PoseTrack
 from pipeline.reps import Rep
 from pipeline.smooth import joint_angle_deg, to_pixels
@@ -62,21 +62,33 @@ class Squat:
 
     name: str = "squat"
 
+    def signal(self, track: PoseTrack) -> NDArray[np.float64]:
+        """per-frame knee angle in degrees for the more visible side."""
+        points_px = to_pixels(track)
+        side = _more_visible_side(track)
+        _, hip_idx, knee_idx, ankle_idx = _SIDE_INDICES[side]
+        return joint_angle_deg(
+            points_px[:, hip_idx],
+            points_px[:, knee_idx],
+            points_px[:, ankle_idx],
+        )
+
     def analyze(self, track: PoseTrack, px_per_cm: float) -> list[RepMetrics]:
         """split the track into squat reps and grade each rep against the rules."""
         if not math.isfinite(px_per_cm) or px_per_cm <= 0.0:
             raise ValueError(f"px_per_cm must be positive, got {px_per_cm}")
         if track.timestamps_s.size == 0:
             return []
-        points_px = to_pixels(track)
         side = _more_visible_side(track)
         shoulder_idx, hip_idx, knee_idx, ankle_idx = _SIDE_INDICES[side]
+        if not landmarks_are_visible(track, (hip_idx, knee_idx, ankle_idx)):
+            raise ValueError(
+                "squat needs a side view with hips, knees and ankles visible; "
+                "could not track them in this video"
+            )
+        points_px = to_pixels(track)
         foot_idx = _SIDE_FOOT_INDEX[side]
-        knee_angle_deg = joint_angle_deg(
-            points_px[:, hip_idx],
-            points_px[:, knee_idx],
-            points_px[:, ankle_idx],
-        )
+        knee_angle_deg = self.signal(track)
         rep_list = reps.split_reps(
             knee_angle_deg,
             track.timestamps_s,
@@ -113,16 +125,15 @@ def _more_visible_side(track: PoseTrack) -> SideName:
     return "right"
 
 
-def _side_score(track: PoseTrack, side: SideName) -> tuple[int, float]:
-    shoulder_idx, hip_idx, knee_idx, ankle_idx = _SIDE_INDICES[side]
-    indices = [shoulder_idx, hip_idx, knee_idx, ankle_idx]
-    points = track.points[:, indices, :]
-    finite_count = int(np.sum(np.isfinite(points)))
-    visibility = track.visibility[:, indices]
+def _side_score(track: PoseTrack, side: SideName) -> tuple[float, float]:
+    _, hip_idx, knee_idx, ankle_idx = _SIDE_INDICES[side]
+    indices = (hip_idx, knee_idx, ankle_idx)
+    coverage = visible_coverage(track, indices)
+    visibility = track.visibility[:, list(indices)]
     finite_visibility = visibility[np.isfinite(visibility)]
     if finite_visibility.size == 0:
-        return finite_count, 0.0
-    return finite_count, float(np.mean(finite_visibility))
+        return coverage, 0.0
+    return coverage, float(np.mean(finite_visibility))
 
 
 def _foot_index_usable(

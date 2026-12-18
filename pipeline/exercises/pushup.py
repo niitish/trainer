@@ -7,7 +7,7 @@ import numpy as np
 from numpy.typing import NDArray
 
 from pipeline.calibrate import speed_mps
-from pipeline.exercises.base import RepMetrics
+from pipeline.exercises.base import RepMetrics, landmarks_are_visible, visible_coverage
 from pipeline.pose import PoseTrack
 from pipeline.reps import Rep, rep_tempo_s, split_reps
 from pipeline.smooth import joint_angle_deg, to_pixels
@@ -41,6 +41,10 @@ class _SideLandmarks:
     def indices(self) -> tuple[int, ...]:
         return (self.shoulder, self.elbow, self.wrist, self.hip, self.knee, self.ankle)
 
+    @property
+    def arm_indices(self) -> tuple[int, int, int]:
+        return (self.shoulder, self.elbow, self.wrist)
+
 
 LEFT_SIDE = _SideLandmarks(shoulder=11, elbow=13, wrist=15, hip=23, knee=25, ankle=27)
 RIGHT_SIDE = _SideLandmarks(shoulder=12, elbow=14, wrist=16, hip=24, knee=26, ankle=28)
@@ -51,6 +55,16 @@ class Pushup:
 
     name = "pushup"
 
+    def signal(self, track: PoseTrack) -> NDArray[np.float64]:
+        """per-frame elbow angle in degrees for the more visible side."""
+        side = _more_visible_side(track)
+        points_px = to_pixels(track)
+        return joint_angle_deg(
+            points_px[:, side.shoulder],
+            points_px[:, side.elbow],
+            points_px[:, side.wrist],
+        )
+
     def analyze(self, track: PoseTrack, px_per_cm: float) -> list[RepMetrics]:
         """split the track into push-up reps and grade each one."""
         if not math.isfinite(px_per_cm) or px_per_cm <= 0:
@@ -60,11 +74,14 @@ class Pushup:
         if track.points.shape[0] == 0:
             return []
         side = _more_visible_side(track)
+        if not landmarks_are_visible(track, (side.shoulder, side.elbow, side.wrist)):
+            raise ValueError(
+                "pushup needs a side view with shoulders, elbows and wrists visible; "
+                "could not track them in this video"
+            )
         points_px = to_pixels(track)
         shoulder = points_px[:, side.shoulder]
-        elbow = points_px[:, side.elbow]
-        wrist = points_px[:, side.wrist]
-        angles_deg = joint_angle_deg(shoulder, elbow, wrist)
+        angles_deg = self.signal(track)
         reps = split_reps(
             angles_deg,
             track.timestamps_s,
@@ -79,19 +96,20 @@ class Pushup:
 
 
 def _more_visible_side(track: PoseTrack) -> _SideLandmarks:
-    left_visibility = _mean_visibility(track, LEFT_SIDE)
-    right_visibility = _mean_visibility(track, RIGHT_SIDE)
-    if right_visibility > left_visibility:
+    left_score = _side_score(track, LEFT_SIDE)
+    right_score = _side_score(track, RIGHT_SIDE)
+    if right_score > left_score:
         return RIGHT_SIDE
     return LEFT_SIDE
 
 
-def _mean_visibility(track: PoseTrack, side: _SideLandmarks) -> float:
+def _side_score(track: PoseTrack, side: _SideLandmarks) -> tuple[float, float]:
+    coverage = visible_coverage(track, side.arm_indices)
     values = track.visibility[:, side.indices]
     finite = values[np.isfinite(values)]
     if finite.size == 0:
-        return 0.0
-    return float(np.mean(finite))
+        return coverage, 0.0
+    return coverage, float(np.mean(finite))
 
 
 def _shoulder_speed_mps(

@@ -6,7 +6,7 @@ import numpy as np
 from numpy.typing import NDArray
 
 from pipeline import calibrate, reps
-from pipeline.exercises.base import RepMetrics
+from pipeline.exercises.base import RepMetrics, landmarks_are_visible
 from pipeline.pose import PoseTrack
 from pipeline.smooth import joint_angle_deg, to_pixels
 
@@ -41,13 +41,24 @@ class Pullup:
 
     name = "pullup"
 
+    def signal(self, track: PoseTrack) -> NDArray[np.float64]:
+        """per-frame elbow angle in degrees, averaging both sides."""
+        return _elbow_angle_deg(to_pixels(track))
+
     def analyze(self, track: PoseTrack, px_per_cm: float) -> list[RepMetrics]:
         """split the track into reps and measure each rep."""
         if not math.isfinite(px_per_cm) or px_per_cm <= 0:
             raise ValueError(f"px_per_cm must be positive, got {px_per_cm}")
+        left_visible = landmarks_are_visible(track, (LEFT_SHOULDER, LEFT_ELBOW, LEFT_WRIST))
+        right_visible = landmarks_are_visible(track, (RIGHT_SHOULDER, RIGHT_ELBOW, RIGHT_WRIST))
+        if not (left_visible or right_visible):
+            raise ValueError(
+                "pullup needs shoulders, elbows and wrists visible; "
+                "could not track them in this video"
+            )
         points_px = to_pixels(track)
         bar_y_px = _infer_bar_y_px(points_px)
-        elbow_deg = _elbow_angle_deg(points_px)
+        elbow_deg = self.signal(track)
         shoulders_px = _nan_safe_midpoint(points_px[:, LEFT_SHOULDER], points_px[:, RIGHT_SHOULDER])
         pull_speed_mps = calibrate.speed_mps(shoulders_px, track.timestamps_s, px_per_cm)
         hips_x_px = _nan_safe_midpoint(points_px[:, LEFT_HIP, 0], points_px[:, RIGHT_HIP, 0])

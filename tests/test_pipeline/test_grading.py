@@ -255,3 +255,47 @@ def test_fallback_grade_clamps_scores_and_skips_non_numeric_items() -> None:
     assert [rep.timestamp_s for rep in grade.reps] == [0.0, 0.0, 0.0]
     assert grade.score == 60
     assert "no weak reps" not in grade.strengths
+
+
+def test_fallback_grade_preserves_rule_issues_from_metrics_reps() -> None:
+    metrics: dict[str, object] = {
+        "rep_scores": [65, 55],
+        "reps": [
+            {
+                "index": 0,
+                "score": 65,
+                "issues": ["rep 1: lower hips below knees", "rep 1: keep torso more upright"],
+            },
+            {
+                "index": 1,
+                "score": 55,
+                "issues": ["rep 2: lower hips below knees", "rep 2: keep knees behind toes"],
+            },
+        ],
+    }
+
+    grade = fallback_grade(metrics)
+
+    assert grade.reps[0].issues == [
+        "rep 1: lower hips below knees",
+        "rep 1: keep torso more upright",
+    ]
+    assert grade.reps[1].issues == [
+        "rep 2: lower hips below knees",
+        "rep 2: keep knees behind toes",
+    ]
+    assert "rep 1: keep torso more upright" in grade.issues
+    assert "rep 2: keep knees behind toes" in grade.issues
+    assert "rep score below 60" not in grade.reps[1].issues
+    assert "rep 2: keep knees behind toes" in grade.summary
+
+
+def test_fallback_grade_adds_generic_issue_for_low_score_without_rule_issues() -> None:
+    metrics: dict[str, object] = {
+        "rep_scores": [55],
+        "reps": [{"index": 0, "score": 55, "issues": []}],
+    }
+
+    grade = fallback_grade(metrics)
+
+    assert grade.reps[0].issues == ["rep score below 60"]
