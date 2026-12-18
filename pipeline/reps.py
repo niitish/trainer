@@ -8,6 +8,10 @@ from typing import Literal
 import numpy as np
 from numpy.typing import NDArray
 
+# first/last frame counts as a rep boundary when it sits within this fraction
+# of the boundary-to-extreme range from the signal's top (max for extreme="min").
+EDGE_TOP_TOLERANCE_FRACTION = 0.1
+
 
 @dataclass(frozen=True)
 class Rep:
@@ -34,7 +38,10 @@ def split_reps(
 
     a rep is start-peak -> extreme -> end-peak, where extreme is a valley for
     extreme="min" and a peak for extreme="max". nan samples are linearly
-    interpolated; partial reps at the start or end are dropped.
+    interpolated. the first or last frame can serve as an end boundary when its
+    value is within EDGE_TOP_TOLERANCE_FRACTION of the signal range from the
+    top, so clips that begin or end at the top count their edge reps; partial
+    reps at the start or end are dropped.
     """
     values: NDArray[np.float64] = np.asarray(signal, dtype=np.float64)
     times: NDArray[np.float64] = np.asarray(timestamps_s, dtype=np.float64)
@@ -63,6 +70,7 @@ def split_reps(
         for index in _local_extrema(values, find_maxima=boundary_is_max)
         if _prominence(values, index, find_maxima=boundary_is_max) >= min_prominence
     ]
+    boundaries = _with_edge_boundaries(values, boundaries, boundary_is_max=boundary_is_max)
     extremes = [
         index
         for index in _local_extrema(values, find_maxima=not boundary_is_max)
@@ -147,6 +155,34 @@ def _local_extrema(values: NDArray[np.float64], *, find_maxima: bool) -> list[in
             extrema.append((index + end) // 2)
         index = end + 1
     return extrema
+
+
+def _with_edge_boundaries(
+    values: NDArray[np.float64],
+    boundaries: list[int],
+    *,
+    boundary_is_max: bool,
+) -> list[int]:
+    """let first/last frames act as boundaries when they sit near the signal top."""
+    if values.size == 0:
+        return boundaries
+    if boundary_is_max:
+        top_value = float(np.max(values))
+        opposite_value = float(np.min(values))
+    else:
+        top_value = float(np.min(values))
+        opposite_value = float(np.max(values))
+    tolerance = EDGE_TOP_TOLERANCE_FRACTION * abs(top_value - opposite_value)
+    boundary_set = set(boundaries)
+    result = list(boundaries)
+    for index in (0, values.size - 1):
+        if index in boundary_set:
+            continue
+        if abs(float(values[index]) - top_value) <= tolerance:
+            result.append(index)
+            boundary_set.add(index)
+    result.sort()
+    return result
 
 
 def _prominence(values: NDArray[np.float64], index: int, *, find_maxima: bool) -> float:

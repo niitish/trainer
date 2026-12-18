@@ -24,6 +24,23 @@ def _wave(
     return signal, timestamps_s
 
 
+def _top_wave(
+    rep_count: int,
+    *,
+    period_s: float = 2.0,
+    amplitude: float = 60.0,
+    baseline: float = 90.0,
+    fps: float = 30.0,
+) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
+    """sine wave with rep_count full top-valley-top reps starting and ending at the top."""
+    frame_count = round(rep_count * period_s * fps) + 1
+    timestamps_s: NDArray[np.float64] = np.arange(frame_count, dtype=np.float64) / fps
+    signal: NDArray[np.float64] = baseline + amplitude * np.cos(
+        2.0 * np.pi * timestamps_s / period_s
+    )
+    return signal, timestamps_s
+
+
 def test_split_reps_min_finds_full_reps_and_sets_timestamps() -> None:
     signal, timestamps_s = _wave(3)
 
@@ -151,6 +168,94 @@ def test_split_reps_drops_partial_rep_at_end() -> None:
 
     assert len(reps) == 2
     assert reps[-1].end_s == pytest.approx(4.5, abs=0.05)
+
+
+def test_split_reps_counts_rep_between_both_top_edges() -> None:
+    signal, timestamps_s = _top_wave(1)
+
+    reps = split_reps(signal, timestamps_s, min_prominence=30.0)
+
+    assert len(reps) == 1
+    rep = reps[0]
+    assert rep.start_idx == 0
+    assert rep.end_idx == len(timestamps_s) - 1
+    assert rep.start_s == pytest.approx(0.0)
+    assert rep.bottom_s == pytest.approx(1.0, abs=0.05)
+    assert rep.end_s == pytest.approx(2.0)
+    assert signal[rep.bottom_idx] == pytest.approx(30.0, abs=1e-9)
+
+
+def test_split_reps_counts_both_top_edges_across_multiple_reps() -> None:
+    signal, timestamps_s = _top_wave(2)
+
+    reps = split_reps(signal, timestamps_s, min_prominence=30.0)
+
+    assert len(reps) == 2
+    assert reps[0].start_idx == 0
+    assert reps[0].end_idx == reps[1].start_idx
+    assert reps[1].end_idx == len(timestamps_s) - 1
+    assert [rep.bottom_s for rep in reps] == pytest.approx([1.0, 3.0], abs=0.05)
+
+
+def test_split_reps_counts_rep_starting_at_top_edge() -> None:
+    timestamps_s: NDArray[np.float64] = np.arange(76, dtype=np.float64) / 30.0
+    signal: NDArray[np.float64] = 90.0 + 60.0 * np.cos(2.0 * np.pi * timestamps_s / 2.0)
+
+    reps = split_reps(signal, timestamps_s, min_prominence=30.0)
+
+    assert len(reps) == 1
+    rep = reps[0]
+    assert rep.start_idx == 0
+    assert rep.start_s == pytest.approx(0.0)
+    assert rep.bottom_s == pytest.approx(1.0, abs=0.05)
+    assert rep.end_s == pytest.approx(2.0, abs=0.05)
+
+
+def test_split_reps_counts_rep_ending_at_top_edge() -> None:
+    timestamps_s: NDArray[np.float64] = np.arange(76, dtype=np.float64) / 30.0
+    signal: NDArray[np.float64] = 90.0 + 60.0 * np.sin(2.0 * np.pi * timestamps_s / 2.0)
+
+    reps = split_reps(signal, timestamps_s, min_prominence=30.0)
+
+    assert len(reps) == 1
+    rep = reps[0]
+    assert rep.start_s == pytest.approx(0.5, abs=0.05)
+    assert rep.bottom_s == pytest.approx(1.5, abs=0.05)
+    assert rep.end_idx == len(timestamps_s) - 1
+    assert rep.end_s == pytest.approx(2.5, abs=0.05)
+
+
+def test_split_reps_ignores_edge_frame_far_from_top() -> None:
+    timestamps_s: NDArray[np.float64] = np.arange(61, dtype=np.float64) / 30.0
+    signal: NDArray[np.float64] = 90.0 + 60.0 * np.cos(2.0 * np.pi * timestamps_s / 2.0)
+    keep = timestamps_s >= 0.3
+
+    reps = split_reps(signal[keep], timestamps_s[keep], min_prominence=30.0)
+
+    assert reps == []
+
+
+def test_split_reps_drops_unreturned_rep_at_end() -> None:
+    timestamps_s: NDArray[np.float64] = np.arange(49, dtype=np.float64) / 30.0
+    signal: NDArray[np.float64] = 90.0 + 60.0 * np.cos(2.0 * np.pi * timestamps_s / 2.0)
+
+    reps = split_reps(signal, timestamps_s, min_prominence=30.0)
+
+    assert reps == []
+
+
+def test_split_reps_max_extreme_counts_top_edges() -> None:
+    base_signal, timestamps_s = _top_wave(1)
+    signal: NDArray[np.float64] = 180.0 - base_signal
+
+    reps = split_reps(signal, timestamps_s, min_prominence=30.0, extreme="max")
+
+    assert len(reps) == 1
+    rep = reps[0]
+    assert rep.start_idx == 0
+    assert rep.end_idx == len(timestamps_s) - 1
+    assert rep.bottom_s == pytest.approx(1.0, abs=0.05)
+    assert signal[rep.bottom_idx] == pytest.approx(150.0, abs=1e-9)
 
 
 def test_split_reps_requires_prominent_boundaries_without_extreme() -> None:
