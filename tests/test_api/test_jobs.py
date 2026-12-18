@@ -21,6 +21,8 @@ SAMPLE_GRADE: dict[str, object] = {
     "summary": "solid set",
     "strengths": ["good depth"],
     "issues": [],
+    "coaching": [],
+    "scoring": {"max_score": 100, "rules": []},
     "reps": [
         {
             "index": 1,
@@ -29,6 +31,8 @@ SAMPLE_GRADE: dict[str, object] = {
             "timestamp_s": 0.5,
             "start_s": 0.0,
             "end_s": 1.0,
+            "coaching": "",
+            "penalties": [],
         }
     ],
 }

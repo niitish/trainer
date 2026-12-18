@@ -177,3 +177,19 @@ def test_pullup_analyze_rejects_missing_arm_landmarks() -> None:
 
     with pytest.raises(ValueError, match="shoulders, elbows and wrists visible"):
         Pullup().analyze(track, px_per_cm=PX_PER_CM)
+
+
+def test_missed_chin_penalty_matches_declared_rule() -> None:
+    metrics = Pullup().analyze(_make_track(rep_count=1, chin_clears=False), px_per_cm=PX_PER_CM)
+    rules_by_name = {rule.name: rule for rule in Pullup.rules}
+
+    assert len(metrics) == 1
+    assert [penalty.rule_name for penalty in metrics[0].penalties] == ["chin_over_bar"]
+    penalty = metrics[0].penalties[0]
+    rule = rules_by_name["chin_over_bar"]
+    assert penalty.points_lost == pullup.CHIN_BAR_PENALTY
+    assert penalty.points_lost == rule.penalty
+    assert penalty.target == rule.target
+    assert penalty.measured is not None
+    assert penalty.measured < rule.target
+    assert metrics[0].score == 100 - penalty.points_lost

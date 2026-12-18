@@ -6,7 +6,13 @@ import numpy as np
 from numpy.typing import NDArray
 
 from pipeline import calibrate, reps
-from pipeline.exercises.base import RepMetrics, landmarks_are_visible
+from pipeline.exercises.base import (
+    Penalty,
+    RepMetrics,
+    Rule,
+    evaluate_rule,
+    landmarks_are_visible,
+)
 from pipeline.pose import PoseTrack
 from pipeline.smooth import joint_angle_deg, to_pixels
 
@@ -22,7 +28,7 @@ RIGHT_HIP = 24
 
 # the bar is not a landmark, so wrists stay on the bar and their median y is the bar height
 CHIN_BELOW_NOSE_CM = 5.0
-FULL_HANG_MIN_ELBOW_DEG = 160.0
+FULL_HANG_MIN_ELBOW_DEG = 155.0  # 5 deg slack for landmark noise
 MAX_HIP_SWING_CM = 12.0
 MIN_ELBOW_PROMINENCE_DEG = 30.0
 MIN_REP_DURATION_S = 0.8
@@ -35,11 +41,48 @@ CHIN_ISSUE = "chin stayed below the bar"
 FULL_HANG_ISSUE = "did not reach a full hang"
 BODY_SWING_ISSUE = "excessive body swing"
 
+RULES: tuple[Rule, ...] = (
+    Rule(
+        name="chin_over_bar",
+        metric_key="chin_clearance_cm",
+        comparison="min",
+        target=0.0,
+        unit="cm",
+        penalty=CHIN_BAR_PENALTY,
+        cue="pull higher until your chin clears the bar",
+    ),
+    Rule(
+        name="full_hang",
+        metric_key="full_hang_elbow_deg",
+        comparison="min",
+        target=FULL_HANG_MIN_ELBOW_DEG,
+        unit="deg",
+        penalty=FULL_HANG_PENALTY,
+        cue="lower all the way down to straight arms between reps",
+    ),
+    Rule(
+        name="body_swing",
+        metric_key="hip_swing_cm",
+        comparison="max",
+        target=MAX_HIP_SWING_CM,
+        unit="cm",
+        penalty=BODY_SWING_PENALTY,
+        cue="brace your core and keep your hips still",
+    ),
+)
+
+_RULE_ISSUES: dict[str, str] = {
+    "chin_over_bar": CHIN_ISSUE,
+    "full_hang": FULL_HANG_ISSUE,
+    "body_swing": BODY_SWING_ISSUE,
+}
+
 
 class Pullup:
     """grades pull-ups from a front or side view."""
 
     name = "pullup"
+    rules: tuple[Rule, ...] = RULES
 
     def signal(self, track: PoseTrack) -> NDArray[np.float64]:
         """per-frame elbow angle in degrees, averaging both sides."""
@@ -151,19 +194,6 @@ def _measure_rep(
     finite_speed = pull_phase_speed[np.isfinite(pull_phase_speed)]
     avg_pull_speed_mps = float(np.mean(finite_speed)) if finite_speed.size > 0 else math.nan
 
-    issues: list[str] = []
-    score = 100
-    if not math.isfinite(chin_clearance_cm) or chin_clearance_cm <= 0.0:
-        issues.append(CHIN_ISSUE)
-        score -= CHIN_BAR_PENALTY
-    if not math.isfinite(full_hang_elbow_deg) or full_hang_elbow_deg < FULL_HANG_MIN_ELBOW_DEG:
-        issues.append(FULL_HANG_ISSUE)
-        score -= FULL_HANG_PENALTY
-    if not math.isfinite(hip_swing_cm) or hip_swing_cm > MAX_HIP_SWING_CM:
-        issues.append(BODY_SWING_ISSUE)
-        score -= BODY_SWING_PENALTY
-    score = max(0, min(100, score))
-
     values = {
         "chin_clearance_cm": chin_clearance_cm,
         "full_hang_elbow_deg": full_hang_elbow_deg,
@@ -173,4 +203,13 @@ def _measure_rep(
         "lower_s": lower_s,
         "avg_pull_speed_mps": avg_pull_speed_mps,
     }
-    return RepMetrics(rep=rep, values=values, issues=issues, score=score)
+    issues: list[str] = []
+    penalties: list[Penalty] = []
+    for rule in RULES:
+        rule_penalty = evaluate_rule(rule, values[rule.metric_key], missing_fails=True)
+        if rule_penalty is not None:
+            issues.append(_RULE_ISSUES[rule.name])
+            penalties.append(rule_penalty)
+    points_lost = sum(penalty.points_lost for penalty in penalties)
+    score = max(0, min(100, 100 - points_lost))
+    return RepMetrics(rep=rep, values=values, issues=issues, score=score, penalties=penalties)

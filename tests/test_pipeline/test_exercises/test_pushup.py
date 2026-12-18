@@ -195,3 +195,22 @@ def test_analyze_picks_the_more_visible_side() -> None:
     metrics = Pushup().analyze(mirrored, px_per_cm=2.0)
     assert len(metrics) == 2
     assert all(not rep_metrics.issues for rep_metrics in metrics)
+
+
+def test_pushup_penalties_match_declared_rules() -> None:
+    metrics = Pushup().analyze(_make_pose_track(130.0, 60.0), px_per_cm=2.0)
+    rules_by_name = {rule.name: rule for rule in Pushup.rules}
+
+    assert len(metrics) == 2
+    for rep_metrics in metrics:
+        assert [penalty.rule_name for penalty in rep_metrics.penalties] == [
+            "elbow_depth",
+            "body_line",
+        ]
+        for penalty in rep_metrics.penalties:
+            rule = rules_by_name[penalty.rule_name]
+            assert penalty.points_lost == rule.penalty
+            assert penalty.target == rule.target
+        assert rep_metrics.score == 100 - sum(
+            penalty.points_lost for penalty in rep_metrics.penalties
+        )

@@ -55,6 +55,39 @@ uv run python -m trainer videos/clip.mp4 --exercise pushup --out jobs/my-run
 
 The exercise is guessed from the filename when `--exercise` is omitted. Output defaults to `jobs/cli-<video-stem>`, including `landmarks.json`, `metrics.json`, `grade.json`, and `overlay.mp4`.
 
+## How scores are assigned
+
+Each rep starts at 100 and loses the penalty points of every failed rule; the final rep score is clamped to 0-100. The same rules are written to `metrics.json` and `grade.json` under `scoring` (`max_score` 100 plus the rule list), each failed rule is recorded as a `penalties` entry with its measured value, target and points lost, and the CLI prints the score map before the rep list.
+
+### Squat (`pipeline/exercises/squat.py`)
+
+| Rule | Target | Penalty | Cue |
+| --- | --- | --- | --- |
+| `squat_depth` | `min_knee_angle_deg` <= 100 deg | 20 | squat deeper for full depth |
+| `hip_below_knee` | `hip_below_knee_cm` >= 0 cm | 15 | lower hips below knees |
+| `back_angle` | `back_angle_deg` <= 35 deg | 20 | keep torso more upright |
+| `knee_forward` | `knee_forward_cm` <= 5 cm | 10 | keep knees behind toes |
+| `tempo` | `tempo_phase_s` (shorter of descent and ascent) >= 0.3 s | 5 | control tempo through the rep |
+
+### Push-up (`pipeline/exercises/pushup.py`)
+
+| Rule | Target | Penalty | Cue |
+| --- | --- | --- | --- |
+| `elbow_depth` | `elbow_depth_deg` <= 100 deg | 25 | lower your chest until your elbows close further |
+| `body_line` | abs(`body_line_deg`) <= 10 deg | 20 | brace your core so hips stay in line with shoulders and ankles |
+| `lockout` | `lockout_deg` >= 155 deg | 20 | press all the way up until your elbows are straight |
+| `tempo` | `tempo_s` >= 1.0 s | 10 | slow the rep down and control both phases |
+
+### Pull-up (`pipeline/exercises/pullup.py`)
+
+| Rule | Target | Penalty | Cue |
+| --- | --- | --- | --- |
+| `chin_over_bar` | `chin_clearance_cm` >= 0 cm | 30 | pull higher until your chin clears the bar |
+| `full_hang` | `full_hang_elbow_deg` >= 155 deg | 25 | lower all the way down to straight arms between reps |
+| `body_swing` | `hip_swing_cm` <= 12 cm | 20 | brace your core and keep your hips still |
+
+`chin_clearance_cm` uses the inferred bar height and assumes the chin is 5 cm below the nose. When a rule's measurement is missing, the push-up depth and lockout rules and all pull-up rules count as failed, while missing squat measurements, the push-up body-line rule and the push-up tempo rule are skipped.
+
 ## Camera assumptions
 
 - Squat: side view (side-view joint angles and depth).
@@ -100,6 +133,6 @@ uv run pytest
 - Single person only; occlusion, loose clothing, or bad lighting degrade landmarks.
 - Frames are sampled at up to 15 fps for analysis, so very fast reps can be missed; no reps detected fails the job.
 - The pull-up bar is not detected directly, only inferred from wrists.
-- LLM grading needs network access and a valid key; errors fall back to the rule-based grade. The fallback is deterministic and does not produce coaching-quality prose.
+- LLM grading needs network access and a valid key; errors fall back to the rule-based grade. The fallback is deterministic and builds coaching text from the rule issues, measured values and targets, but it is terser than the LLM coach.
 - Pixel-to-cm calibration assumes an adult body (~170 cm) and standing proportions, so absolute speeds are approximate.
 - Overlay rendering re-encodes with FFmpeg `libx264`, so FFmpeg must be installed with that encoder; long clips can take a while to process.

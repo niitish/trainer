@@ -176,3 +176,19 @@ def test_squat_analyze_rejects_missing_leg_landmarks() -> None:
 
     with pytest.raises(ValueError, match="side view with hips, knees and ankles visible"):
         Squat().analyze(track, px_per_cm=PX_PER_CM)
+
+
+def test_shallow_squat_penalty_matches_declared_depth_rule() -> None:
+    metrics = _analyze(_SHALLOW_BOTTOM)
+    rules_by_name = {rule.name: rule for rule in Squat.rules}
+    penalties = metrics[0].penalties
+
+    assert penalties
+    assert all(penalty.rule_name in rules_by_name for penalty in penalties)
+    depth_penalty = next(penalty for penalty in penalties if penalty.rule_name == "squat_depth")
+    depth_rule = rules_by_name["squat_depth"]
+    assert depth_penalty.points_lost == depth_rule.penalty
+    assert depth_penalty.target == depth_rule.target
+    assert depth_penalty.measured is not None
+    assert depth_penalty.measured > depth_rule.target
+    assert metrics[0].score == max(0, 100 - sum(penalty.points_lost for penalty in penalties))

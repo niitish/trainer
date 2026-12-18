@@ -7,7 +7,14 @@ import numpy as np
 from numpy.typing import NDArray
 
 from pipeline import reps
-from pipeline.exercises.base import RepMetrics, landmarks_are_visible, visible_coverage
+from pipeline.exercises.base import (
+    Penalty,
+    RepMetrics,
+    Rule,
+    evaluate_rule,
+    landmarks_are_visible,
+    visible_coverage,
+)
 from pipeline.pose import PoseTrack
 from pipeline.reps import Rep
 from pipeline.smooth import joint_angle_deg, to_pixels
@@ -47,6 +54,54 @@ TEMPO_PENALTY = 5
 
 MAX_SCORE = 100
 
+RULES: tuple[Rule, ...] = (
+    Rule(
+        name="squat_depth",
+        metric_key="min_knee_angle_deg",
+        comparison="max",
+        target=DEPTH_KNEE_ANGLE_MAX_DEG,
+        unit="deg",
+        penalty=DEPTH_PENALTY,
+        cue="squat deeper for full depth",
+    ),
+    Rule(
+        name="hip_below_knee",
+        metric_key="hip_below_knee_cm",
+        comparison="min",
+        target=HIP_BELOW_KNEE_MIN_CM,
+        unit="cm",
+        penalty=HIP_BELOW_KNEE_PENALTY,
+        cue="lower hips below knees",
+    ),
+    Rule(
+        name="back_angle",
+        metric_key="back_angle_deg",
+        comparison="max",
+        target=BACK_ANGLE_MAX_DEG,
+        unit="deg",
+        penalty=BACK_ANGLE_PENALTY,
+        cue="keep torso more upright",
+    ),
+    Rule(
+        name="knee_forward",
+        metric_key="knee_forward_cm",
+        comparison="max",
+        target=KNEE_FORWARD_MAX_CM,
+        unit="cm",
+        penalty=KNEE_FORWARD_PENALTY,
+        cue="keep knees behind toes",
+    ),
+    Rule(
+        name="tempo",
+        metric_key="tempo_phase_s",
+        comparison="min",
+        target=MIN_TEMPO_PHASE_S,
+        unit="s",
+        penalty=TEMPO_PENALTY,
+        cue="control tempo through the rep",
+    ),
+)
+
 _SIDE_INDICES: dict[SideName, tuple[int, int, int, int]] = {
     "left": (LEFT_SHOULDER, LEFT_HIP, LEFT_KNEE, LEFT_ANKLE),
     "right": (RIGHT_SHOULDER, RIGHT_HIP, RIGHT_KNEE, RIGHT_ANKLE),
@@ -61,6 +116,7 @@ class Squat:
     """side-view squat analysis: depth, back angle, knee tracking and tempo."""
 
     name: str = "squat"
+    rules: tuple[Rule, ...] = RULES
 
     def signal(self, track: PoseTrack) -> NDArray[np.float64]:
         """per-frame knee angle in degrees for the more visible side."""
@@ -233,26 +289,6 @@ def _analyze_rep(
         ascent_s,
     )
 
-    issues: list[str] = []
-    penalty = 0
-    rep_cue = f"rep {rep.index + 1}"
-    if math.isfinite(min_knee_angle_deg) and min_knee_angle_deg > DEPTH_KNEE_ANGLE_MAX_DEG:
-        issues.append(f"{rep_cue}: squat deeper for full depth")
-        penalty += DEPTH_PENALTY
-    if math.isfinite(hip_below_knee_cm) and hip_below_knee_cm < HIP_BELOW_KNEE_MIN_CM:
-        issues.append(f"{rep_cue}: lower hips below knees")
-        penalty += HIP_BELOW_KNEE_PENALTY
-    if math.isfinite(back_angle_deg) and back_angle_deg > BACK_ANGLE_MAX_DEG:
-        issues.append(f"{rep_cue}: keep torso more upright")
-        penalty += BACK_ANGLE_PENALTY
-    if math.isfinite(knee_forward_cm) and knee_forward_cm > KNEE_FORWARD_MAX_CM:
-        issues.append(f"{rep_cue}: keep knees behind toes")
-        penalty += KNEE_FORWARD_PENALTY
-    if descent_s < MIN_TEMPO_PHASE_S or ascent_s < MIN_TEMPO_PHASE_S:
-        issues.append(f"{rep_cue}: control tempo through the rep")
-        penalty += TEMPO_PENALTY
-
-    score = max(0, min(MAX_SCORE, MAX_SCORE - penalty))
     values: dict[str, float] = {
         "min_knee_angle_deg": min_knee_angle_deg,
         "hip_below_knee_cm": hip_below_knee_cm,
@@ -260,9 +296,21 @@ def _analyze_rep(
         "knee_forward_cm": knee_forward_cm,
         "descent_s": float(descent_s),
         "ascent_s": float(ascent_s),
+        "tempo_phase_s": float(min(descent_s, ascent_s)),
         "ascent_speed_mps": ascent_speed_mps,
     }
-    return RepMetrics(rep=rep, values=values, issues=issues, score=score)
+
+    issues: list[str] = []
+    penalties: list[Penalty] = []
+    rep_cue = f"rep {rep.index + 1}"
+    for rule in RULES:
+        rule_penalty = evaluate_rule(rule, values[rule.metric_key])
+        if rule_penalty is not None:
+            issues.append(f"{rep_cue}: {rule.cue}")
+            penalties.append(rule_penalty)
+    penalty_total = sum(rule_penalty.points_lost for rule_penalty in penalties)
+    score = max(0, min(MAX_SCORE, MAX_SCORE - penalty_total))
+    return RepMetrics(rep=rep, values=values, issues=issues, score=score, penalties=penalties)
 
 
 def _y_delta_cm(top_y: float, bottom_y: float, px_per_cm: float) -> float:

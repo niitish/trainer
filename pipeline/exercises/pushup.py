@@ -7,7 +7,14 @@ import numpy as np
 from numpy.typing import NDArray
 
 from pipeline.calibrate import speed_mps
-from pipeline.exercises.base import RepMetrics, landmarks_are_visible, visible_coverage
+from pipeline.exercises.base import (
+    Penalty,
+    RepMetrics,
+    Rule,
+    evaluate_rule,
+    landmarks_are_visible,
+    visible_coverage,
+)
 from pipeline.pose import PoseTrack
 from pipeline.reps import Rep, rep_tempo_s, split_reps
 from pipeline.smooth import joint_angle_deg, to_pixels
@@ -17,7 +24,7 @@ MIN_ELBOW_PROMINENCE_DEG = 20.0
 MIN_REP_DURATION_S = 0.8
 MAX_ELBOW_DEPTH_DEG = 100.0  # bottom elbow angle must close to at most this
 MAX_BODY_LINE_DEVIATION_DEG = 10.0
-MIN_LOCKOUT_ELBOW_DEG = 160.0
+MIN_LOCKOUT_ELBOW_DEG = 155.0  # 5 deg slack for landmark noise
 MIN_REP_TEMPO_S = 1.0
 
 # point penalties for each failed rule
@@ -26,6 +33,45 @@ DEPTH_PENALTY = 25
 BODY_LINE_PENALTY = 20
 LOCKOUT_PENALTY = 20
 TEMPO_PENALTY = 10
+
+RULES: tuple[Rule, ...] = (
+    Rule(
+        name="elbow_depth",
+        metric_key="elbow_depth_deg",
+        comparison="max",
+        target=MAX_ELBOW_DEPTH_DEG,
+        unit="deg",
+        penalty=DEPTH_PENALTY,
+        cue="lower your chest until your elbows close further",
+    ),
+    Rule(
+        name="body_line",
+        metric_key="body_line_deg",
+        comparison="max",
+        target=MAX_BODY_LINE_DEVIATION_DEG,
+        unit="deg",
+        penalty=BODY_LINE_PENALTY,
+        cue="brace your core so hips stay in line with shoulders and ankles",
+    ),
+    Rule(
+        name="lockout",
+        metric_key="lockout_deg",
+        comparison="min",
+        target=MIN_LOCKOUT_ELBOW_DEG,
+        unit="deg",
+        penalty=LOCKOUT_PENALTY,
+        cue="press all the way up until your elbows are straight",
+    ),
+    Rule(
+        name="tempo",
+        metric_key="tempo_s",
+        comparison="min",
+        target=MIN_REP_TEMPO_S,
+        unit="s",
+        penalty=TEMPO_PENALTY,
+        cue="slow the rep down and control both phases",
+    ),
+)
 
 
 @dataclass(frozen=True)
@@ -54,6 +100,7 @@ class Pushup:
     """grades push-up reps from a side-view pose track."""
 
     name = "pushup"
+    rules: tuple[Rule, ...] = RULES
 
     def signal(self, track: PoseTrack) -> NDArray[np.float64]:
         """per-frame elbow angle in degrees for the more visible side."""
@@ -138,26 +185,6 @@ def _grade_rep(
     tempo_s = descent_s + ascent_s
     ascent_speed_mps = _mean_speed_mps(shoulder_speed_mps, rep.bottom_idx, rep.end_idx)
 
-    issues: list[str] = []
-    score = BASE_SCORE
-    if not math.isfinite(elbow_depth_deg) or elbow_depth_deg > MAX_ELBOW_DEPTH_DEG:
-        issues.append("elbow depth too shallow")
-        score -= DEPTH_PENALTY
-    if math.isfinite(body_line_deg) and abs(body_line_deg) > MAX_BODY_LINE_DEVIATION_DEG:
-        # positive deviation means the hip sits below the shoulder-ankle line
-        if body_line_deg > 0:
-            issues.append("hip sag")
-        else:
-            issues.append("hip pike")
-        score -= BODY_LINE_PENALTY
-    if not math.isfinite(lockout_deg) or lockout_deg < MIN_LOCKOUT_ELBOW_DEG:
-        issues.append("incomplete lockout")
-        score -= LOCKOUT_PENALTY
-    if tempo_s < MIN_REP_TEMPO_S:
-        issues.append("tempo too fast")
-        score -= TEMPO_PENALTY
-    score = max(0, min(100, score))
-
     values = {
         "elbow_depth_deg": elbow_depth_deg,
         "body_line_deg": body_line_deg,
@@ -167,7 +194,35 @@ def _grade_rep(
         "tempo_s": tempo_s,
         "ascent_speed_mps": ascent_speed_mps,
     }
-    return RepMetrics(rep=rep, values=values, issues=issues, score=score)
+
+    rules_by_metric = {rule.metric_key: rule for rule in RULES}
+    issues: list[str] = []
+    penalties: list[Penalty] = []
+    depth_penalty = evaluate_rule(
+        rules_by_metric["elbow_depth_deg"], elbow_depth_deg, missing_fails=True
+    )
+    if depth_penalty is not None:
+        issues.append("elbow depth too shallow")
+        penalties.append(depth_penalty)
+    body_penalty = evaluate_rule(rules_by_metric["body_line_deg"], abs(body_line_deg))
+    if body_penalty is not None:
+        # positive deviation means the hip sits below the shoulder-ankle line
+        if body_line_deg > 0:
+            issues.append("hip sag")
+        else:
+            issues.append("hip pike")
+        penalties.append(body_penalty)
+    lockout_penalty = evaluate_rule(rules_by_metric["lockout_deg"], lockout_deg, missing_fails=True)
+    if lockout_penalty is not None:
+        issues.append("incomplete lockout")
+        penalties.append(lockout_penalty)
+    tempo_penalty = evaluate_rule(rules_by_metric["tempo_s"], tempo_s)
+    if tempo_penalty is not None:
+        issues.append("tempo too fast")
+        penalties.append(tempo_penalty)
+    points_lost = sum(penalty.points_lost for penalty in penalties)
+    score = max(0, min(100, BASE_SCORE - points_lost))
+    return RepMetrics(rep=rep, values=values, issues=issues, score=score, penalties=penalties)
 
 
 def _body_line_deviation_deg(frame_points_px: NDArray[np.float64], side: _SideLandmarks) -> float:

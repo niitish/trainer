@@ -12,12 +12,39 @@ import pytest
 from numpy.typing import NDArray
 
 from pipeline import analysis, calibrate, exercises, grading, ingest, overlay, pose, smooth
-from pipeline.exercises.base import Exercise, RepMetrics
+from pipeline.exercises.base import Exercise, Penalty, RepMetrics, Rule
 from pipeline.grading import GradingError, RepFeedback, SetGrade
 from pipeline.pose import LANDMARK_COUNT, PoseTrack
 from pipeline.reps import Rep
 
 JOB_DIR_NAME = "job"
+
+_SAMPLE_RULES: tuple[Rule, ...] = (
+    Rule(
+        name="back_angle",
+        metric_key="back_angle_deg",
+        comparison="max",
+        target=35.0,
+        unit="deg",
+        penalty=20,
+        cue="keep torso more upright",
+    ),
+)
+
+_SAMPLE_SCORING: dict[str, object] = {
+    "max_score": 100,
+    "rules": [
+        {
+            "name": "back_angle",
+            "metric_key": "back_angle_deg",
+            "comparison": "max",
+            "target": 35.0,
+            "unit": "deg",
+            "penalty": 20,
+            "cue": "keep torso more upright",
+        }
+    ],
+}
 
 
 def _make_track() -> PoseTrack:
@@ -67,6 +94,7 @@ def _sample_reps() -> list[RepMetrics]:
             values={"back_angle_deg": 20.0, "ascent_speed_mps": 0.8},
             issues=["rep 2: keep torso more upright"],
             score=70,
+            penalties=[Penalty(rule_name="back_angle", points_lost=20, measured=50.0, target=35.0)],
         ),
     ]
 
@@ -127,6 +155,7 @@ def _install_stage_fakes(
 
     class _FakeExercise:
         name = "squat"
+        rules = _SAMPLE_RULES
 
         def analyze(self, raw_track: PoseTrack, px_per_cm: float) -> list[RepMetrics]:
             return rep_metrics
@@ -183,8 +212,15 @@ def test_analyze_video_writes_artifacts_and_merges_grade(
             summary="strong set",
             strengths=["good depth"],
             issues=["keep chest up"],
+            coaching=["brace harder each rep"],
             reps=[
-                RepFeedback(rep_index=0, score=95, issues=["brace harder"], timestamp_s=0.4),
+                RepFeedback(
+                    rep_index=0,
+                    score=95,
+                    issues=["brace harder"],
+                    timestamp_s=0.4,
+                    coaching="keep ribs down and brace before the descent",
+                ),
             ],
         )
 
@@ -217,12 +253,14 @@ def test_analyze_video_writes_artifacts_and_merges_grade(
     assert set(metrics_payload) == {
         "exercise",
         "px_per_cm",
+        "scoring",
         "reps",
         "speed_drop_pct",
         "rep_scores",
     }
     assert metrics_payload["exercise"] == "squat"
     assert metrics_payload["px_per_cm"] == 2.0
+    assert metrics_payload["scoring"] == _SAMPLE_SCORING
     assert metrics_payload["speed_drop_pct"] == pytest.approx(20.0)
     assert metrics_payload["rep_scores"] == [100, 70]
     assert metrics_payload["reps"] == [
@@ -233,6 +271,7 @@ def test_analyze_video_writes_artifacts_and_merges_grade(
             "end_s": 1.0,
             "score": 100,
             "issues": [],
+            "penalties": [],
             "values": {
                 "back_angle_deg": 12.0,
                 "ascent_speed_mps": 1.0,
@@ -246,6 +285,14 @@ def test_analyze_video_writes_artifacts_and_merges_grade(
             "end_s": 2.0,
             "score": 70,
             "issues": ["rep 2: keep torso more upright"],
+            "penalties": [
+                {
+                    "rule_name": "back_angle",
+                    "points_lost": 20,
+                    "measured": 50.0,
+                    "target": 35.0,
+                }
+            ],
             "values": {"back_angle_deg": 20.0, "ascent_speed_mps": 0.8},
         },
     ]
@@ -254,11 +301,21 @@ def test_analyze_video_writes_artifacts_and_merges_grade(
     grade_payload: dict[str, object] = json.loads(
         (job_dir / "grade.json").read_text(encoding="utf-8")
     )
-    assert set(grade_payload) == {"score", "summary", "strengths", "issues", "reps"}
+    assert set(grade_payload) == {
+        "score",
+        "summary",
+        "strengths",
+        "issues",
+        "coaching",
+        "scoring",
+        "reps",
+    }
     assert grade_payload["score"] == 88
     assert grade_payload["summary"] == "strong set"
     assert grade_payload["strengths"] == ["good depth"]
     assert grade_payload["issues"] == ["keep chest up"]
+    assert grade_payload["coaching"] == ["brace harder each rep"]
+    assert grade_payload["scoring"] == _SAMPLE_SCORING
     assert grade_payload["reps"] == [
         {
             "index": 0,
@@ -267,6 +324,8 @@ def test_analyze_video_writes_artifacts_and_merges_grade(
             "timestamp_s": 0.4,
             "start_s": 0.0,
             "end_s": 1.0,
+            "coaching": "keep ribs down and brace before the descent",
+            "penalties": [],
         },
         {
             "index": 1,
@@ -275,13 +334,31 @@ def test_analyze_video_writes_artifacts_and_merges_grade(
             "timestamp_s": 1.5,
             "start_s": 1.0,
             "end_s": 2.0,
+            "coaching": "",
+            "penalties": [
+                {
+                    "rule_name": "back_angle",
+                    "points_lost": 20,
+                    "measured": 50.0,
+                    "target": 35.0,
+                }
+            ],
         },
     ]
     raw_reps = grade_payload["reps"]
     assert isinstance(raw_reps, list)
     for raw_rep in raw_reps:
         assert isinstance(raw_rep, dict)
-        assert set(raw_rep) == {"index", "score", "issues", "timestamp_s", "start_s", "end_s"}
+        assert set(raw_rep) == {
+            "index",
+            "score",
+            "issues",
+            "timestamp_s",
+            "start_s",
+            "end_s",
+            "coaching",
+            "penalties",
+        }
 
     assert capture.target_fps == pytest.approx(15.0)
     assert capture.spans == [
@@ -342,12 +419,25 @@ def test_analyze_video_uses_fallback_grade_without_api_key(
     grade_payload: dict[str, object] = json.loads(
         (job_dir / "grade.json").read_text(encoding="utf-8")
     )
-    assert set(grade_payload) == {"score", "summary", "strengths", "issues", "reps"}
+    assert set(grade_payload) == {
+        "score",
+        "summary",
+        "strengths",
+        "issues",
+        "coaching",
+        "scoring",
+        "reps",
+    }
     assert grade_payload["score"] == 85
     assert grade_payload["summary"] == (
         "fallback grade: 2 reps averaged 85; issues: rep 2: keep torso more upright"
     )
     assert grade_payload["issues"] == ["rep 2: keep torso more upright"]
+    assert grade_payload["scoring"] == _SAMPLE_SCORING
+    raw_coaching = grade_payload["coaching"]
+    assert isinstance(raw_coaching, list)
+    assert 3 <= len(raw_coaching) <= 5
+    assert any("fix back angle" in action for action in raw_coaching if isinstance(action, str))
     assert grade_payload["reps"] == [
         {
             "index": 0,
@@ -356,6 +446,11 @@ def test_analyze_video_uses_fallback_grade_without_api_key(
             "timestamp_s": 0.0,
             "start_s": 0.0,
             "end_s": 1.0,
+            "coaching": (
+                "clean rep scored 100/100 with every rule passed. "
+                "Good: back angle 12 deg (target at most 35 deg)."
+            ),
+            "penalties": [],
         },
         {
             "index": 1,
@@ -364,6 +459,18 @@ def test_analyze_video_uses_fallback_grade_without_api_key(
             "timestamp_s": 0.0,
             "start_s": 1.0,
             "end_s": 2.0,
+            "coaching": (
+                "lost 20 pts: back angle (measured 50 deg; target at most 35 deg, -20 pts). "
+                "Fix it: keep torso more upright."
+            ),
+            "penalties": [
+                {
+                    "rule_name": "back_angle",
+                    "points_lost": 20,
+                    "measured": 50.0,
+                    "target": 35.0,
+                }
+            ],
         },
     ]
     assert "fallback" in caplog.text.lower()

@@ -7,7 +7,7 @@ from collections.abc import Callable
 from pathlib import Path
 
 from pipeline import calibrate, exercises, grading, ingest, overlay, pose, smooth
-from pipeline.exercises.base import RepMetrics
+from pipeline.exercises.base import Penalty, RepMetrics, Rule
 from pipeline.grading import SetGrade
 
 logger = logging.getLogger(__name__)
@@ -58,10 +58,39 @@ def _speed_drop_pct(rep_metrics: list[RepMetrics]) -> float | None:
     return (first_speed - last_speed) / first_speed * 100.0
 
 
+def _penalty_payload(penalty: Penalty) -> dict[str, object]:
+    measured = None if penalty.measured is None else _finite_or_none(float(penalty.measured))
+    return {
+        "rule_name": penalty.rule_name,
+        "points_lost": int(penalty.points_lost),
+        "measured": measured,
+        "target": float(penalty.target),
+    }
+
+
+def _scoring_payload(rules: tuple[Rule, ...]) -> dict[str, object]:
+    return {
+        "max_score": int(grading.MAX_SCORE),
+        "rules": [
+            {
+                "name": rule.name,
+                "metric_key": rule.metric_key,
+                "comparison": rule.comparison,
+                "target": float(rule.target),
+                "unit": rule.unit,
+                "penalty": int(rule.penalty),
+                "cue": rule.cue,
+            }
+            for rule in rules
+        ],
+    }
+
+
 def _build_metrics(
     exercise_name: str,
     px_per_cm: float,
     rep_metrics: list[RepMetrics],
+    rules: tuple[Rule, ...],
 ) -> dict[str, object]:
     reps_payload: list[dict[str, object]] = []
     rep_scores: list[int] = []
@@ -75,6 +104,7 @@ def _build_metrics(
                 "end_s": float(rep.end_s),
                 "score": int(rep_metric.score),
                 "issues": list(rep_metric.issues),
+                "penalties": [_penalty_payload(penalty) for penalty in rep_metric.penalties],
                 "values": {
                     key: _finite_or_none(float(value)) for key, value in rep_metric.values.items()
                 },
@@ -84,6 +114,7 @@ def _build_metrics(
     return {
         "exercise": exercise_name,
         "px_per_cm": float(px_per_cm),
+        "scoring": _scoring_payload(rules),
         "reps": reps_payload,
         "speed_drop_pct": _speed_drop_pct(rep_metrics),
         "rep_scores": rep_scores,
@@ -112,7 +143,11 @@ def _grade_metrics(
         return grading.fallback_grade(metrics)
 
 
-def _build_grade_payload(set_grade: SetGrade, rep_metrics: list[RepMetrics]) -> dict[str, object]:
+def _build_grade_payload(
+    set_grade: SetGrade,
+    rep_metrics: list[RepMetrics],
+    rules: tuple[Rule, ...],
+) -> dict[str, object]:
     feedback_by_index = {feedback.rep_index: feedback for feedback in set_grade.reps}
     reps_payload: list[dict[str, object]] = []
     for rep_metric in rep_metrics:
@@ -125,10 +160,12 @@ def _build_grade_payload(set_grade: SetGrade, rep_metrics: list[RepMetrics]) -> 
                 if issue not in issues:
                     issues.append(issue)
             timestamp_s = float(feedback.timestamp_s)
+            coaching = feedback.coaching
         else:
             score = int(rep_metric.score)
             issues = list(rep_metric.issues)
             timestamp_s = float(rep.bottom_s)
+            coaching = ""
         reps_payload.append(
             {
                 "index": int(rep.index),
@@ -137,6 +174,8 @@ def _build_grade_payload(set_grade: SetGrade, rep_metrics: list[RepMetrics]) -> 
                 "timestamp_s": timestamp_s,
                 "start_s": float(rep.start_s),
                 "end_s": float(rep.end_s),
+                "coaching": coaching,
+                "penalties": [_penalty_payload(penalty) for penalty in rep_metric.penalties],
             }
         )
     return {
@@ -144,6 +183,8 @@ def _build_grade_payload(set_grade: SetGrade, rep_metrics: list[RepMetrics]) -> 
         "summary": set_grade.summary,
         "strengths": list(set_grade.strengths),
         "issues": list(set_grade.issues),
+        "coaching": list(set_grade.coaching),
+        "scoring": _scoring_payload(rules),
         "reps": reps_payload,
     }
 
@@ -204,12 +245,12 @@ def analyze_video(
             "check the camera angle and exercise choice"
         )
 
-    metrics = _build_metrics(exercise_name, px_per_cm, rep_metrics)
+    metrics = _build_metrics(exercise_name, px_per_cm, rep_metrics, exercise.rules)
     _write_json(job_dir / "metrics.json", metrics)
 
     _report_progress(on_progress, 0.78, "grade")
     set_grade = _grade_metrics(metrics, api_key=api_key, base_url=base_url, model=model)
-    grade_payload = _build_grade_payload(set_grade, rep_metrics)
+    grade_payload = _build_grade_payload(set_grade, rep_metrics, exercise.rules)
     _write_json(job_dir / "grade.json", grade_payload)
 
     _report_progress(on_progress, 0.88, "overlay")

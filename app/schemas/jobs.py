@@ -6,6 +6,35 @@ from pydantic import BaseModel, Field
 
 ExerciseName = Literal["squat", "pushup", "pullup"]
 JobStatus = Literal["queued", "processing", "done", "failed"]
+RuleComparison = Literal["min", "max"]
+
+
+class ScoringRule(BaseModel):
+    """one rule in a job's score map, parsed from grade.json."""
+
+    name: str
+    metric_key: str
+    comparison: RuleComparison
+    target: float
+    unit: str
+    penalty: int
+    cue: str
+
+
+class ScoringInfo(BaseModel):
+    """score map shared by metrics.json and grade.json."""
+
+    max_score: int = 100
+    rules: list[ScoringRule] = Field(default_factory=list)
+
+
+class RepPenalty(BaseModel):
+    """one rule penalty applied to a rep."""
+
+    rule_name: str
+    points_lost: int
+    measured: float | None = None
+    target: float
 
 
 class JobCreateResponse(BaseModel):
@@ -23,6 +52,8 @@ class RepGrade(BaseModel):
     timestamp_s: float
     start_s: float
     end_s: float
+    coaching: str = ""
+    penalties: list[RepPenalty] = Field(default_factory=list)
 
 
 class GradeResult(BaseModel):
@@ -32,6 +63,8 @@ class GradeResult(BaseModel):
     summary: str
     strengths: list[str] = Field(default_factory=list)
     issues: list[str] = Field(default_factory=list)
+    coaching: list[str] = Field(default_factory=list)
+    scoring: ScoringInfo = Field(default_factory=ScoringInfo)
     reps: list[RepGrade] = Field(default_factory=list)
 
 

@@ -75,6 +75,21 @@ def _install_fake_analysis(monkeypatch: pytest.MonkeyPatch) -> list[_AnalysisCal
             "summary": "solid set",
             "strengths": ["good depth"],
             "issues": ["keep chest up"],
+            "coaching": ["brace harder before each rep", "keep the 1.6 s tempo"],
+            "scoring": {
+                "max_score": 100,
+                "rules": [
+                    {
+                        "name": "back_angle",
+                        "metric_key": "back_angle_deg",
+                        "comparison": "max",
+                        "target": 35.0,
+                        "unit": "deg",
+                        "penalty": 20,
+                        "cue": "keep torso more upright",
+                    }
+                ],
+            },
             "reps": [
                 {
                     "index": 0,
@@ -83,6 +98,8 @@ def _install_fake_analysis(monkeypatch: pytest.MonkeyPatch) -> list[_AnalysisCal
                     "timestamp_s": 0.4,
                     "start_s": 0.0,
                     "end_s": 1.0,
+                    "coaching": "good depth and tempo on this rep",
+                    "penalties": [],
                 },
                 {
                     "index": 1,
@@ -91,6 +108,8 @@ def _install_fake_analysis(monkeypatch: pytest.MonkeyPatch) -> list[_AnalysisCal
                     "timestamp_s": 1.5,
                     "start_s": 1.0,
                     "end_s": 2.0,
+                    "coaching": "keep the chest up through the bottom",
+                    "penalties": [],
                 },
             ],
         }
@@ -131,9 +150,17 @@ def test_cli_guesses_exercise_and_uses_default_out_dir(
     assert "probe+decode" in output
     assert "Score: 88/100" in output
     assert "Summary: solid set" in output
+    assert "brace harder before each rep" in output
+    assert "Score map:" in output
+    assert "back_angle" in output
+    assert "<= 35 deg" in output
+    assert "-20" in output
+    assert output.index("Score map:") < output.index("Rep 1:")
     assert "Rep 1: 95/100" in output
     assert "Rep 2: 72/100" in output
     assert "keep torso more upright" in output
+    assert "coaching: good depth and tempo on this rep" in output
+    assert "coaching: keep the chest up through the bottom" in output
 
 
 def test_cli_uses_explicit_exercise_and_out_dir(

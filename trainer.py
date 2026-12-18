@@ -14,10 +14,20 @@ from pipeline.exercises import EXERCISE_NAMES
 
 
 @dataclass(frozen=True)
+class _RuleSummary:
+    name: str
+    comparison: str
+    target: float
+    unit: str
+    penalty: int
+
+
+@dataclass(frozen=True)
 class _RepSummary:
     index: int
     score: int
     issues: list[str]
+    coaching: str
     start_s: float
     end_s: float
 
@@ -26,6 +36,8 @@ class _RepSummary:
 class _GradeSummary:
     score: int
     summary: str
+    coaching: list[str]
+    scoring: list[_RuleSummary]
     reps: list[_RepSummary]
 
 
@@ -101,6 +113,33 @@ def _as_str_list(value: object, name: str) -> list[str]:
     return strings
 
 
+def _load_scoring(payload: dict[str, object]) -> list[_RuleSummary]:
+    raw_scoring = payload.get("scoring")
+    if raw_scoring is None:
+        return []
+    scoring = _as_dict(raw_scoring, "scoring")
+    raw_rules = scoring.get("rules", [])
+    if raw_rules is None:
+        return []
+    rules: list[_RuleSummary] = []
+    for position, raw_rule in enumerate(_as_list(raw_rules, "scoring.rules")):
+        name = f"scoring.rules[{position}]"
+        rule = _as_dict(raw_rule, name)
+        comparison = _as_str(rule.get("comparison"), f"{name}.comparison")
+        if comparison not in ("min", "max"):
+            raise RuntimeError(f"grade.json {name}.comparison must be min or max")
+        rules.append(
+            _RuleSummary(
+                name=_as_str(rule.get("name"), f"{name}.name"),
+                comparison=comparison,
+                target=_as_float(rule.get("target"), f"{name}.target"),
+                unit=_as_str(rule.get("unit"), f"{name}.unit"),
+                penalty=_as_int(rule.get("penalty"), f"{name}.penalty"),
+            )
+        )
+    return rules
+
+
 def _load_grade(grade_path: Path) -> _GradeSummary:
     try:
         raw: object = json.loads(grade_path.read_text(encoding="utf-8"))
@@ -116,15 +155,34 @@ def _load_grade(grade_path: Path) -> _GradeSummary:
                 index=_as_int(rep.get("index"), f"reps[{position}].index"),
                 score=_as_int(rep.get("score"), f"reps[{position}].score"),
                 issues=_as_str_list(rep.get("issues"), f"reps[{position}].issues"),
+                coaching=_as_str(rep.get("coaching", ""), f"reps[{position}].coaching"),
                 start_s=_as_float(rep.get("start_s"), f"reps[{position}].start_s"),
                 end_s=_as_float(rep.get("end_s"), f"reps[{position}].end_s"),
             )
         )
+    raw_coaching = payload.get("coaching", [])
+    if raw_coaching is None:
+        raw_coaching = []
     return _GradeSummary(
         score=_as_int(payload.get("score"), "score"),
         summary=_as_str(payload.get("summary"), "summary"),
+        coaching=_as_str_list(raw_coaching, "coaching"),
+        scoring=_load_scoring(payload),
         reps=reps,
     )
+
+
+def _format_number(value: float) -> str:
+    rounded = round(value, 1)
+    if rounded == round(rounded):
+        return str(round(rounded))
+    return f"{rounded:.1f}"
+
+
+def _format_target(rule: _RuleSummary) -> str:
+    symbol = "<=" if rule.comparison == "max" else ">="
+    unit = f" {rule.unit}" if rule.unit else ""
+    return f"{symbol} {_format_number(rule.target)}{unit}"
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -183,12 +241,28 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     print(f"Score: {grade.score}/100")
     print(f"Summary: {grade.summary}")
+    if grade.coaching:
+        print("Coaching:")
+        for action in grade.coaching:
+            print(f"  - {action}")
+    if grade.scoring:
+        rule_width = max(len("rule"), *(len(rule.name) for rule in grade.scoring))
+        target_width = max(len("target"), *(len(_format_target(rule)) for rule in grade.scoring))
+        print("Score map:")
+        print(f"  {'rule':<{rule_width}}  {'target':<{target_width}}  points")
+        for rule in grade.scoring:
+            print(
+                f"  {rule.name:<{rule_width}}  "
+                f"{_format_target(rule):<{target_width}}  -{rule.penalty}"
+            )
     for rep in grade.reps:
         issue_text = "; ".join(rep.issues) if rep.issues else "no issues"
         print(
             f"Rep {rep.index + 1}: {rep.score}/100 "
             f"[{rep.start_s:.1f}s-{rep.end_s:.1f}s] {issue_text}"
         )
+        if rep.coaching:
+            print(f"  coaching: {rep.coaching}")
     print(f"Output: {out_dir}")
     return 0
 
