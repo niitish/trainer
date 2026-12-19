@@ -1,6 +1,6 @@
 const POLL_INTERVAL_MS = 1000;
 const CONFETTI_PARTICLES = 68;
-const CONFETTI_COLORS = ["#b9f24c", "#ffd166", "#5cc8ff", "#ff8585", "#b79cff", "#5bd6a2"];
+const CONFETTI_COLORS = ["#f2f2f0", "#cfcfcc", "#9a9a9d", "#6e6e72"];
 
 const EXERCISE_LABELS = {
   squat: "Squat",
@@ -34,7 +34,9 @@ const EXERCISE_LABELS = {
  * @property {number} progress
  * @property {string} stage
  * @property {string | null} error
- * @property {string} exercise
+ * @property {string | null} exercise
+ * @property {string | null} detected_exercise
+ * @property {number | null} detection_confidence
  * @property {JobResult | null} result
  */
 
@@ -95,39 +97,45 @@ function detailToMessage(value) {
   return "";
 }
 
+function payloadMessage(payload) {
+  if (!isRecord(payload)) {
+    return "";
+  }
+  return (
+    detailToMessage(payload.detail) ||
+    detailToMessage(payload.error) ||
+    detailToMessage(payload.message)
+  );
+}
+
+function statusFallbackMessage(status, statusText) {
+  if (status === 413) {
+    return "The video is too large to upload.";
+  }
+  if (status === 415) {
+    return "That video format is not supported.";
+  }
+  if (status === 404) {
+    return "That job could not be found.";
+  }
+  if (status === 422) {
+    return "The upload was rejected. Check the file and try again.";
+  }
+  if (status >= 500) {
+    return "The server hit an error. Please try again in a moment.";
+  }
+  const suffix = statusText ? ` ${statusText}` : "";
+  return `Request failed (${status}${suffix}).`;
+}
+
 async function readErrorMessage(response) {
   let message = "";
   try {
-    const payload = await response.json();
-    if (isRecord(payload)) {
-      message =
-        detailToMessage(payload.detail) ||
-        detailToMessage(payload.error) ||
-        detailToMessage(payload.message);
-    }
+    message = payloadMessage(await response.json());
   } catch {
     // body was not json, fall back to status based copy
   }
-  if (message) {
-    return message;
-  }
-  if (response.status === 413) {
-    return "The video is too large to upload.";
-  }
-  if (response.status === 415) {
-    return "That video format is not supported.";
-  }
-  if (response.status === 404) {
-    return "That job could not be found.";
-  }
-  if (response.status === 422) {
-    return "The upload was rejected. Check the file and try again.";
-  }
-  if (response.status >= 500) {
-    return "The server hit an error. Please try again in a moment.";
-  }
-  const statusText = response.statusText ? ` ${response.statusText}` : "";
-  return `Request failed (${response.status}${statusText}).`;
+  return message || statusFallbackMessage(response.status, response.statusText);
 }
 
 async function requestJson(url, options = {}) {
@@ -151,22 +159,52 @@ async function requestJson(url, options = {}) {
  * upload a workout video and start a grading job.
  *
  * @param {File} file
- * @param {string} exercise
+ * @param {(fraction: number) => void} [onProgress]
  * @returns {Promise<{ job_id: string }>}
  */
-export async function uploadVideo(file, exercise) {
-  const formData = new FormData();
-  formData.append("file", file);
-  formData.append("exercise", exercise);
-  const payload = await requestJson("/api/jobs", {
-    method: "POST",
-    body: formData,
-    headers: { Accept: "application/json" },
+export function uploadVideo(file, onProgress) {
+  return new Promise((resolve, reject) => {
+    const formData = new FormData();
+    formData.append("file", file);
+    const xhr = new XMLHttpRequest();
+    xhr.open("POST", "/api/jobs");
+    xhr.setRequestHeader("Accept", "application/json");
+    xhr.upload.addEventListener("progress", (event) => {
+      if (!event.lengthComputable || typeof onProgress !== "function") {
+        return;
+      }
+      onProgress(clamp(event.loaded / event.total, 0, 1));
+    });
+    xhr.addEventListener("load", () => {
+      let payload = null;
+      try {
+        payload = JSON.parse(xhr.responseText);
+      } catch {
+        payload = null;
+      }
+      if (xhr.status < 200 || xhr.status >= 300) {
+        const message =
+          payloadMessage(payload) || statusFallbackMessage(xhr.status, xhr.statusText);
+        reject(new Error(message));
+        return;
+      }
+      if (!isRecord(payload) || typeof payload.job_id !== "string" || payload.job_id.length === 0) {
+        reject(new Error("The server did not return a job id."));
+        return;
+      }
+      if (typeof onProgress === "function") {
+        onProgress(1);
+      }
+      resolve({ job_id: payload.job_id });
+    });
+    xhr.addEventListener("error", () => {
+      reject(new Error("Could not reach the server. Check your connection and try again."));
+    });
+    xhr.addEventListener("abort", () => {
+      reject(new Error("The upload was cancelled."));
+    });
+    xhr.send(formData);
   });
-  if (!isRecord(payload) || typeof payload.job_id !== "string" || payload.job_id.length === 0) {
-    throw new Error("The server did not return a job id.");
-  }
-  return { job_id: payload.job_id };
 }
 
 /**
@@ -450,14 +488,14 @@ function byId(id) {
 function init() {
   const form = /** @type {HTMLFormElement} */ (byId("upload-form"));
   const fileInput = /** @type {HTMLInputElement} */ (byId("file-input"));
-  const exerciseSelect = /** @type {HTMLSelectElement} */ (byId("exercise-select"));
   const submitBtn = /** @type {HTMLButtonElement} */ (byId("submit-btn"));
   const formError = byId("form-error");
-  const uploadingDetail = byId("uploading-detail");
-  const processingStage = byId("processing-stage");
-  const processingPercent = byId("processing-percent");
-  const progressBar = byId("progress-bar");
-  const progressFill = byId("progress-fill");
+  const progressSteps = /** @type {HTMLOListElement} */ (byId("progress-steps"));
+  const uploadStep = byId("step-upload");
+  const uploadPercent = byId("upload-percent");
+  const uploadFile = byId("upload-file");
+  const uploadBar = byId("upload-bar");
+  const uploadFill = byId("upload-fill");
   const processingJob = byId("processing-job");
   const newVideoBtn = /** @type {HTMLButtonElement} */ (byId("new-video-btn"));
   const video = /** @type {HTMLVideoElement} */ (byId("overlay-video"));
@@ -467,6 +505,7 @@ function init() {
   const scoreNumber = byId("score-number");
   const rankTitleEl = byId("rank-title");
   const resultMeta = byId("result-meta");
+  const detectedExercise = byId("detected-exercise");
   const resultSummary = byId("result-summary");
   const resultStrengths = byId("result-strengths");
   const resultIssues = byId("result-issues");
@@ -475,20 +514,42 @@ function init() {
   const failedMessage = byId("failed-message");
   const retryBtn = /** @type {HTMLButtonElement} */ (byId("retry-btn"));
   const announcer = byId("announcer");
+  const dropzone = byId("dropzone");
+  const fileLabel = byId("file-label");
+
+  const DEFAULT_FILE_LABEL = fileLabel.textContent ?? "Drop a clip or browse";
 
   const stateSections = {
     idle: byId("state-idle"),
-    uploading: byId("state-uploading"),
-    processing: byId("state-processing"),
+    progress: byId("state-progress"),
     done: byId("state-done"),
     failed: byId("state-failed"),
   };
+
+  const ANALYSIS_STEPS = [
+    { key: "prepare", label: "Preparing clip", stages: ["queued", "starting", "probe+decode"] },
+    { key: "pose", label: "Tracking pose", stages: ["pose"] },
+    { key: "reps", label: "Measuring reps", stages: ["smooth", "calibrate", "detect", "exercise.analyze"] },
+    { key: "grade", label: "Grading form", stages: ["grade"] },
+    { key: "overlay", label: "Rendering overlay", stages: ["overlay"] },
+  ];
+  /** @type {Map<string, string>} */
+  const STAGE_TO_STEP = new Map();
+  for (const step of ANALYSIS_STEPS) {
+    for (const stage of step.stages) {
+      STAGE_TO_STEP.set(stage, step.key);
+    }
+  }
 
   let activeToken = 0;
   /** @type {HTMLButtonElement | null} */
   let selectedRepButton = null;
   /** @type {(() => void) | null} */
   let pendingSeek = null;
+  /** @type {Map<string, { item: HTMLLIElement, value: HTMLElement, track: HTMLElement, fill: HTMLElement }>} */
+  const analysisStepEls = new Map();
+  /** @type {string | null} */
+  let activeAnalysisKey = null;
 
   function announce(message) {
     announcer.textContent = message;
@@ -517,7 +578,17 @@ function init() {
   function setFormBusy(isBusy) {
     submitBtn.disabled = isBusy;
     fileInput.disabled = isBusy;
-    exerciseSelect.disabled = isBusy;
+  }
+
+  function setFileDisplay() {
+    const file = fileInput.files && fileInput.files.length > 0 ? fileInput.files[0] : null;
+    if (file) {
+      fileLabel.textContent = file.name;
+      dropzone.classList.add("has-file");
+    } else {
+      fileLabel.textContent = DEFAULT_FILE_LABEL;
+      dropzone.classList.remove("has-file");
+    }
   }
 
   function errorToMessage(error) {
@@ -555,22 +626,124 @@ function init() {
     }
   }
 
+  function resetProgressView(fileName) {
+    for (const child of [...progressSteps.children]) {
+      if (child !== uploadStep) {
+        child.remove();
+      }
+    }
+    analysisStepEls.clear();
+    activeAnalysisKey = null;
+    uploadStep.dataset.state = "active";
+    uploadPercent.textContent = "0%";
+    uploadFile.textContent = fileName;
+    uploadBar.classList.add("indeterminate");
+    uploadBar.setAttribute("aria-valuenow", "0");
+    uploadFill.style.width = "0%";
+    processingJob.textContent = "";
+  }
+
+  function setUploadProgress(fraction) {
+    const progress = Number.isFinite(fraction) ? clamp(fraction, 0, 1) : 0;
+    const percent = Math.round(progress * 100);
+    uploadBar.classList.remove("indeterminate");
+    uploadFill.style.width = `${percent}%`;
+    uploadBar.setAttribute("aria-valuenow", String(percent));
+    uploadPercent.textContent = `${percent}%`;
+  }
+
+  function finishUploadStep() {
+    setUploadProgress(1);
+    uploadStep.dataset.state = "done";
+    uploadPercent.textContent = "100%";
+  }
+
+  function createAnalysisStep(definition) {
+    const item = document.createElement("li");
+    item.className = "progress-step";
+    item.dataset.state = "active";
+
+    const head = document.createElement("div");
+    head.className = "step-head";
+    const icon = document.createElement("span");
+    icon.className = "step-icon";
+    icon.setAttribute("aria-hidden", "true");
+    const name = document.createElement("span");
+    name.className = "step-name";
+    name.textContent = definition.label;
+    const value = document.createElement("span");
+    value.className = "step-value";
+    value.textContent = "0%";
+    head.append(icon, name, value);
+
+    const track = document.createElement("div");
+    track.className = "progress-track";
+    track.setAttribute("role", "progressbar");
+    track.setAttribute("aria-label", `${definition.label} progress`);
+    track.setAttribute("aria-valuemin", "0");
+    track.setAttribute("aria-valuemax", "100");
+    track.setAttribute("aria-valuenow", "0");
+    const fill = document.createElement("div");
+    fill.className = "progress-fill";
+    track.append(fill);
+
+    item.append(head, track);
+    progressSteps.append(item);
+    const entry = { item, value, track, fill };
+    analysisStepEls.set(definition.key, entry);
+    return entry;
+  }
+
+  function finishAnalysisStep(entry) {
+    entry.item.dataset.state = "done";
+    entry.value.textContent = "";
+    entry.track.hidden = true;
+  }
+
+  function advanceAnalysisSteps(rawStage, progress) {
+    const stage = typeof rawStage === "string" ? rawStage.trim() : "";
+    const mappedKey = STAGE_TO_STEP.get(stage);
+    const fallbackKey = activeAnalysisKey ?? "prepare";
+    const targetKey = mappedKey ?? fallbackKey;
+    const targetIndex = ANALYSIS_STEPS.findIndex((step) => step.key === targetKey);
+    if (targetIndex < 0) {
+      return;
+    }
+    for (let index = 0; index <= targetIndex; index += 1) {
+      const definition = ANALYSIS_STEPS[index];
+      if (!definition) {
+        continue;
+      }
+      const existing = analysisStepEls.get(definition.key);
+      if (index < targetIndex) {
+        const entry = existing ?? createAnalysisStep(definition);
+        if (entry.item.dataset.state !== "done") {
+          finishAnalysisStep(entry);
+        }
+        continue;
+      }
+      const entry = existing ?? createAnalysisStep(definition);
+      const percent = Math.round(clamp(progress, 0, 1) * 100);
+      entry.item.dataset.state = "active";
+      entry.track.hidden = false;
+      entry.value.textContent = `${percent}%`;
+      entry.fill.style.width = `${percent}%`;
+      entry.track.setAttribute("aria-valuenow", String(percent));
+      if (activeAnalysisKey !== definition.key) {
+        activeAnalysisKey = definition.key;
+        announce(`${definition.label}.`);
+      }
+    }
+  }
+
   function renderProcessing(job) {
     const rawProgress = Number(job.progress);
     const progress = Number.isFinite(rawProgress) ? clamp(rawProgress, 0, 1) : 0;
-    const percent = Math.round(progress * 100);
-    progressFill.style.width = `${percent}%`;
-    progressBar.setAttribute("aria-valuenow", String(percent));
-    processingPercent.textContent = `${percent}%`;
-    const stage =
-      typeof job.stage === "string" && job.stage.trim()
-        ? job.stage.trim()
-        : job.status === "queued"
-          ? "Waiting in queue…"
-          : "Processing…";
-    if (processingStage.textContent !== stage) {
-      processingStage.textContent = stage;
+    const stage = typeof job.stage === "string" ? job.stage.trim() : "";
+    if (stage === "done") {
+      return;
     }
+    advanceAnalysisSteps(stage, progress);
   }
 
   function resetDoneView() {
@@ -587,6 +760,8 @@ function init() {
     resultStrengths.replaceChildren();
     resultIssues.replaceChildren();
     resultMeta.textContent = "";
+    detectedExercise.textContent = "";
+    detectedExercise.hidden = true;
     rankTitleEl.textContent = "";
     scoreNumber.textContent = "0";
     scoreRing.style.setProperty("--score-pct", "0%");
@@ -639,7 +814,8 @@ function init() {
     const number = document.createElement("span");
     number.className = "rep-number";
     const numericIndex = Number(rep.index);
-    number.textContent = `Rep ${Number.isFinite(numericIndex) ? numericIndex : position + 1}`;
+    const repNumber = Number.isFinite(numericIndex) ? numericIndex + 1 : position + 1;
+    number.textContent = `Rep ${repNumber}`;
 
     const time = document.createElement("span");
     time.className = "rep-time";
@@ -687,7 +863,26 @@ function init() {
     return listItem;
   }
 
-  function renderDone(job, exercise, fallbackJobId) {
+  function renderDetectedExercise(job) {
+    const detected =
+      typeof job.detected_exercise === "string" ? job.detected_exercise.trim() : "";
+    if (!detected) {
+      detectedExercise.textContent = "";
+      detectedExercise.hidden = true;
+      return;
+    }
+    const label = EXERCISE_LABELS[detected] ?? detected;
+    const confidence = Number(job.detection_confidence);
+    let text = `Detected: ${label}`;
+    if (job.detection_confidence !== null && Number.isFinite(confidence)) {
+      const percent = Math.round(clamp(confidence, 0, 1) * 100);
+      text = `Detected: ${label} (${percent}% sure)`;
+    }
+    detectedExercise.textContent = text;
+    detectedExercise.hidden = false;
+  }
+
+  function renderDone(job, fallbackJobId) {
     const result = job.result;
     if (!result) {
       showFailed("The job finished without a result.");
@@ -707,12 +902,18 @@ function init() {
     scoreNumber.textContent = String(score);
     rankTitleEl.textContent = rank;
 
-    const rawExercise =
-      typeof job.exercise === "string" && job.exercise.trim() ? job.exercise.trim() : exercise;
+    const overrideExercise =
+      typeof job.exercise === "string" && job.exercise.trim() ? job.exercise.trim() : "";
+    const detectedName =
+      typeof job.detected_exercise === "string" && job.detected_exercise.trim()
+        ? job.detected_exercise.trim()
+        : "";
+    const rawExercise = overrideExercise || detectedName;
     const exerciseLabel = EXERCISE_LABELS[rawExercise] ?? (rawExercise || "Workout");
     const reps = Array.isArray(result.reps) ? result.reps : [];
     const repWord = reps.length === 1 ? "rep" : "reps";
     resultMeta.textContent = `${exerciseLabel} · ${reps.length} ${repWord}`;
+    renderDetectedExercise(job);
 
     resultSummary.textContent =
       typeof result.summary === "string" && result.summary.trim()
@@ -752,11 +953,12 @@ function init() {
     clearFormError();
     if (options.clearForm) {
       form.reset();
+      setFileDisplay();
     }
     showState("idle");
   }
 
-  async function pollJob(jobId, exercise, token) {
+  async function pollJob(jobId, token) {
     while (token === activeToken) {
       const job = await getJob(jobId);
       if (token !== activeToken) {
@@ -771,7 +973,7 @@ function init() {
         return;
       }
       if (job.status === "done") {
-        renderDone(job, exercise, jobId);
+        renderDone(job, jobId);
         return;
       }
       if (job.status !== "queued" && job.status !== "processing") {
@@ -783,27 +985,28 @@ function init() {
     }
   }
 
-  async function startJob(file, exercise) {
+  async function startJob(file) {
     const token = ++activeToken;
     clearFormError();
     resetDoneView();
     setFormBusy(true);
-    uploadingDetail.textContent = `Uploading ${file.name}…`;
-    showState("uploading");
+    resetProgressView(file.name);
+    showState("progress");
     announce("Uploading video.");
     try {
-      const { job_id: jobId } = await uploadVideo(file, exercise);
+      const { job_id: jobId } = await uploadVideo(file, (fraction) => {
+        if (token === activeToken) {
+          setUploadProgress(fraction);
+        }
+      });
       if (token !== activeToken) {
         return;
       }
-      processingStage.textContent = "Starting analysis…";
-      processingPercent.textContent = "0%";
-      progressFill.style.width = "0%";
-      progressBar.setAttribute("aria-valuenow", "0");
+      finishUploadStep();
       processingJob.textContent = `Job ID: ${jobId}`;
-      showState("processing");
-      announce("Analyzing video.");
-      await pollJob(jobId, exercise, token);
+      advanceAnalysisSteps("queued", 0);
+      announce("Upload complete. Analyzing video.");
+      await pollJob(jobId, token);
     } catch (error) {
       if (token !== activeToken) {
         return;
@@ -821,19 +1024,46 @@ function init() {
       fileInput.focus();
       return;
     }
-    const exercise = exerciseSelect.value;
-    if (!Object.prototype.hasOwnProperty.call(EXERCISE_LABELS, exercise)) {
-      showFormError("Pick an exercise: squat, push-up, or pull-up.");
-      exerciseSelect.focus();
-      return;
-    }
-    void startJob(file, exercise);
+    void startJob(file);
   });
 
   fileInput.addEventListener("change", () => {
+    setFileDisplay();
     if (fileInput.files && fileInput.files.length > 0) {
       clearFormError();
     }
+  });
+
+  for (const type of ["dragenter", "dragover"]) {
+    dropzone.addEventListener(type, (event) => {
+      event.preventDefault();
+      if (!fileInput.disabled) {
+        dropzone.classList.add("is-dragging");
+      }
+    });
+  }
+
+  dropzone.addEventListener("dragleave", (event) => {
+    if (event.relatedTarget instanceof Node && dropzone.contains(event.relatedTarget)) {
+      return;
+    }
+    dropzone.classList.remove("is-dragging");
+  });
+
+  dropzone.addEventListener("drop", (event) => {
+    event.preventDefault();
+    dropzone.classList.remove("is-dragging");
+    if (fileInput.disabled) {
+      return;
+    }
+    const dropped = event.dataTransfer && event.dataTransfer.files;
+    if (!dropped || dropped.length === 0) {
+      return;
+    }
+    const transfer = new DataTransfer();
+    transfer.items.add(dropped[0]);
+    fileInput.files = transfer.files;
+    fileInput.dispatchEvent(new Event("change", { bubbles: true }));
   });
 
   newVideoBtn.addEventListener("click", () => {
